@@ -37,6 +37,7 @@ P2P=auto
 EXTRA_ARGS='--allowed-origins ["*"] --max-model-len 262144'
 MAX_SEQS=8
 MAX_BATCHED=2048
+DSPARK=7
 """
 
 
@@ -139,7 +140,9 @@ def main():
         return {"health": 200, "cmdline": {
                     "max-model-len": "262144", "max-num-seqs": "8",
                     "max-num-batched-tokens": "2048",
-                    "served-model-name": "DeepSeek-V4.1-Flash", "port": "8000"},
+                    "served-model-name": "DeepSeek-V4.1-Flash", "port": "8000",
+                    "speculative-config": '{"method":"dspark","num_speculative_tokens":7}',
+                    "dspark": "7"},
                 "container": "running", "published_port": "8000",
                 "checked_at": "11:00:00", "gpus": []}
     mod.runtime_status = fake_running
@@ -198,6 +201,20 @@ def main():
     code, data = post("/api/defaults", {"action": "save", "source": "running"})
     assert_eq(code, 200, "POST save running")
     assert_eq(data["defaults"]["source"], "running", "POST save running source")
+
+    # edit the default snapshot itself (does not touch .env)
+    code, data = post("/api/defaults", {"action": "save_edited", "values": {
+        "SERVED_MODEL_NAME": "DeepSeek-V4.1-Flash",
+        "MAX_SEQS": "6", "MAX_MODEL_LEN": "131072", "MAX_BATCHED": "2048",
+        "DSPARK": "5", "PORT": "8000", "P2P": "auto"}})
+    assert_eq(code, 200, "POST save_edited")
+    assert_eq(data["defaults"]["source"], "manual", "save_edited source")
+    assert_eq(data["defaults"]["values"]["MAX_SEQS"], "6", "save_edited max seqs")
+    assert_eq(data["defaults"]["values"]["MAX_MODEL_LEN"], "131072", "save_edited ctx")
+    assert_eq(data["defaults"]["values"]["DSPARK"], "5", "save_edited dspark")
+    code, data = post("/api/defaults", {"action": "save_edited", "values": {
+        "DSPARK": "8"}})
+    assert_eq(code, 400, "save_edited rejects dspark 8")
 
     # no-op config save + saveAsDefault must still snapshot
     code, data = post("/api/config", {"values": {}, "saveAsDefault": True})

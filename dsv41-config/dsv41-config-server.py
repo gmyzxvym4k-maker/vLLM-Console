@@ -62,6 +62,9 @@ EDITABLE = {
     "MAX_BATCHED": {"label": "批量 Token 上限", "kind": "int", "min": 256, "max": 8192,
                     "default": 2048,
                     "tip": "--max-num-batched-tokens：调度器每步处理的最大 token 总量。改大会提升 prefill 吞吐，但显存峰值更高。"},
+    "DSPARK": {"label": "DSpark 投机 token 数", "kind": "int", "min": 0, "max": 7,
+               "default": 7,
+               "tip": "--speculative-config 的 num_speculative_tokens：0=关闭 DSpark；1–4=固定草稿数；5–7=启用自适应深度（by_load 与深度提示随值收窄）。改完需重建容器（保存并应用）生效。"},
     "PORT": {"label": "服务端口", "kind": "int", "min": 1024, "max": 65535,
              "default": 8000, "reserved": [8001, 8002, 8889, 5173],
              "tip": "对外 API 端口（start.sh 的 PORT，映射到容器内 8000）。改完后 CORS 网关(8001)与浏览器跨域重定向会自动跟随，但客户端 Base URL 要同步改成新端口。"},
@@ -140,6 +143,7 @@ def current_values():
         "SERVED_MODEL_NAME": e.get("SERVED_MODEL_NAME", "dsv41-flash"),
         "MAX_SEQS": e.get("MAX_SEQS", "8"),
         "MAX_BATCHED": e.get("MAX_BATCHED", "2048"),
+        "DSPARK": e.get("DSPARK", "7"),
         "MAX_MODEL_LEN": m.group(1) if m else str(DEFAULT_CTX),
         "PORT": e.get("PORT", "8000"),
         "P2P": e.get("P2P", "auto"),
@@ -282,10 +286,21 @@ def container_cmdline():
     text = out.splitlines()[0] if out.strip() else ""
     d = {}
     for flag in ("--max-model-len", "--max-num-seqs", "--max-num-batched-tokens",
-                 "--served-model-name", "--max-num-seqs", "--port"):
+                 "--served-model-name", "--max-num-seqs", "--port",
+                 "--speculative-config"):
         m = re.search(re.escape(flag) + r"(?:\s+|=)([^\s]+)", text)
         if m:
             d[flag.lstrip("-")] = m.group(1)
+    spec = d.get("speculative-config")
+    if spec:
+        try:
+            cfg = json.loads(spec)
+            if isinstance(cfg, dict) and cfg.get("num_speculative_tokens") is not None:
+                d["dspark"] = str(cfg["num_speculative_tokens"])
+        except ValueError:
+            pass
+    else:
+        d["dspark"] = "0"
     return d, text
 
 
@@ -400,6 +415,7 @@ def diff_config():
         ("并发数", vals["MAX_SEQS"], live.get("max-num-seqs", "")),
         ("上下文大小", vals["MAX_MODEL_LEN"], live.get("max-model-len", "")),
         ("批量 Token 上限", vals["MAX_BATCHED"], live.get("max-num-batched-tokens", "")),
+        ("DSpark 投机 token 数", vals["DSPARK"], live.get("dspark", "")),
         ("服务端口", vals["PORT"], rt.get("published_port", "")),
     ]
     for label, want, got in pairs:
@@ -417,6 +433,7 @@ DEFAULT_FIELD_LABELS = {
     "MAX_SEQS": "并发数",
     "MAX_MODEL_LEN": "上下文大小",
     "MAX_BATCHED": "批量 Token 上限",
+    "DSPARK": "DSpark 投机 token 数",
     "PORT": "服务端口",
     "P2P": "P2P 模式",
     "API_KEY": "API Key",
@@ -558,6 +575,7 @@ def running_env_text():
         "MAX_SEQS": pick("max-num-seqs", "MAX_SEQS"),
         "MAX_MODEL_LEN": pick("max-model-len", "MAX_MODEL_LEN"),
         "MAX_BATCHED": pick("max-num-batched-tokens", "MAX_BATCHED"),
+        "DSPARK": pick("dspark", "DSPARK"),
         "PORT": str(rt.get("published_port") or cur.get("PORT") or "").strip(),
         "P2P": cur.get("P2P", "auto"),
         "API_KEY": cur.get("API_KEY", ""),
@@ -605,6 +623,24 @@ def save_default(saved_by="", text=None, source="env", source_detail=""):
         }
         _write_atomic(DEFAULT_META, json.dumps(meta, ensure_ascii=False, indent=2), 0o600)
     return default_summary()
+
+
+def save_edited_default(values, saved_by=""):
+    """Persist values edited on the page as the default snapshot.
+
+    The snapshot is based on the existing default (or .env when none exists),
+    so keys the form does not show are preserved. It does not touch .env.
+    """
+    clean, errors = validate(values)
+    if errors:
+        return None, errors
+    base = default_env_text()
+    if base is None:
+        base = ENV_FILE.read_text(encoding="utf-8")
+    text = build_env_text(clean, base_text=base)
+    summary = save_default(saved_by, text=text, source="manual",
+                           source_detail="页面编辑")
+    return summary, []
 
 
 def load_default(saved_by=""):
@@ -1004,6 +1040,19 @@ class Handler(BaseHTTPRequestHandler):
                     "ok": True, "defaults": summary,
                     "message": "已保存当前%s为默认启动配置（%s）"
                                % (label, summary.get("saved_at", "—"))})
+            if action == "save_edited":
+                try:
+                    summary, errors = save_edited_default(body.get("values"), by)
+                except Exception as exc:
+                    return self._send(500, {"ok": False,
+                        "error": "保存编辑后的默认配置失败：%s" % exc})
+                if errors:
+                    return self._send(400, {"ok": False,
+                        "error": "编辑后的默认配置未通过校验", "errors": errors})
+                return self._send(200, {
+                    "ok": True, "defaults": summary,
+                    "message": "已保存编辑后的默认启动配置（%s）"
+                               % summary.get("saved_at", "—")})
             if action == "load":
                 try:
                     res = load_default(by)
@@ -1085,6 +1134,7 @@ def current_values_from_text(text):
         "SERVED_MODEL_NAME": e.get("SERVED_MODEL_NAME", "dsv41-flash"),
         "MAX_SEQS": e.get("MAX_SEQS", "8"),
         "MAX_BATCHED": e.get("MAX_BATCHED", "2048"),
+        "DSPARK": e.get("DSPARK", "7"),
         "MAX_MODEL_LEN": m.group(1) if m else str(DEFAULT_CTX),
         "PORT": e.get("PORT", "8000"),
         "P2P": e.get("P2P", "auto"),

@@ -92,7 +92,7 @@
 <div class="head">
   <h1><i></i>DSV4.1-Flash 专属配置</h1>
   <span class="sub">DeepSeek-V4.1-Flash · 4× CMP 170HX · Docker recipe</span>
-  <span class="sub" id="buildTag" title="页面构建标记，用于确认浏览器加载的是最新版本">build 1111-1112</span>
+  <span class="sub" id="buildTag" title="页面构建标记，用于确认浏览器加载的是最新版本">build 1116-1345</span>
   <span class="spacer"></span>
   <span id="svcBadge" class="badge gray">检测中…</span>
   <button onclick="load(true)">刷新</button>
@@ -148,6 +148,11 @@
       <div class="tip">调度器每步处理的最大 token 总量（256–8192）。</div>
     </div>
     <div class="fld">
+      <label>DSpark 投机 token 数 <span title="--speculative-config 的 num_speculative_tokens">(?)</span></label>
+      <input id="f_DSPARK" type="number" min="0" max="7" step="1">
+      <div class="tip">0=关闭 DSpark；1–4=固定草稿数；5–7=启用自适应深度（by_load/深度提示随值收窄）。改完需重建容器生效。</div>
+    </div>
+    <div class="fld">
       <label>P2P 模式 <span title="跨卡直连">(?)</span></label>
       <select id="f_P2P">
         <option value="auto">auto · 校验后启用（推荐）</option>
@@ -181,6 +186,7 @@
   <div class="actions">
     <button class="primary" id="btnSaveRunning" onclick="saveDefault('running')">保存运行中配置为默认</button>
     <button id="btnSaveDefault" onclick="saveDefault('env')">保存 .env 为默认</button>
+    <button id="btnEditDefault" onclick="editDefault()">编辑默认配置</button>
     <button id="btnLoadDefaultForm" onclick="loadDefaultToForm()">载入默认配置到表单</button>
     <button id="btnRestoreDefault" onclick="restoreDefaultEnv()">用默认配置覆盖 .env</button>
     <button class="danger" id="btnClearDefault" onclick="clearDefault()">清除默认配置</button>
@@ -210,7 +216,7 @@
 
 <script>
 const $ = id => document.getElementById(id);
-let timer = null, applying = false, lastValues = {}, kvBudget = 0, svcState = '', svcHealthy = false;
+let timer = null, applying = false, lastValues = {}, kvBudget = 0, svcState = '', svcHealthy = false, defaultEditing = false;
 let currentDefaults = {};   // [default-start-1111] 最近一次 /api/config 返回的默认启动配置
 
 function msg(text, kind){
@@ -246,7 +252,7 @@ async function api(path, opt){
 
 function collect(){
   const v = {};
-  for(const k of ['SERVED_MODEL_NAME','MAX_SEQS','MAX_MODEL_LEN','MAX_BATCHED','PORT','P2P']){
+  for(const k of ['SERVED_MODEL_NAME','MAX_SEQS','MAX_MODEL_LEN','MAX_BATCHED','DSPARK','PORT','P2P']){
     v[k] = $( 'f_'+k ).value.trim();
   }
   const k = $('f_API_KEY').value.trim();
@@ -352,8 +358,14 @@ function renderDefault(d){
   currentDefaults = d || {};
   const body = $('defaultBody');
   if(!body) return;
+  if(defaultEditing){
+    // The edit form must survive the 15s poll; the caller updates
+    // currentDefaults in place and saveEditedDefault renders it afterwards.
+    syncDefaultBtns();
+    return;
+  }
   if(!currentDefaults.exists){
-    body.innerHTML = '<div class="note warn" style="margin:0 0 10px">尚未保存默认启动配置。点「保存当前配置为默认」把当前 .env 存成一份可恢复的启动参数快照。</div>';
+    body.innerHTML = '<div class="note warn" style="margin:0 0 10px">尚未保存默认启动配置。点「保存运行中配置为默认」/「保存 .env 为默认」存一份快照，或点「编辑默认配置」直接填写并保存。</div>';
     syncDefaultBtns();
     return;
   }
@@ -363,6 +375,7 @@ function renderDefault(d){
     ['MAX_SEQS','并发数'],
     ['MAX_MODEL_LEN','上下文大小'],
     ['MAX_BATCHED','批量 Token 上限'],
+    ['DSPARK','DSpark 投机 token 数'],
     ['PORT','服务端口'],
     ['P2P','P2P 模式'],
     ['API_KEY','API Key']
@@ -396,11 +409,13 @@ function renderDefault(d){
 
 function syncDefaultBtns(){
   const exists = !!currentDefaults.exists;
-  const busy = applying;
+  const busy = applying || defaultEditing;
   const saveBtn = $('btnSaveDefault');
   if(saveBtn) saveBtn.disabled = busy;
   const saveRunBtn = $('btnSaveRunning');
   if(saveRunBtn) saveRunBtn.disabled = busy || svcState !== 'running' || !svcHealthy;
+  const editBtn = $('btnEditDefault');
+  if(editBtn) editBtn.disabled = applying || defaultEditing;
   ['btnLoadDefaultForm','btnRestoreDefault','btnClearDefault'].forEach(id => {
     const b = $(id); if(b) b.disabled = busy || !exists;
   });
@@ -428,7 +443,7 @@ async function saveDefault(source){
 function loadDefaultToForm(){
   if(!currentDefaults.exists){ msg('尚未保存默认启动配置。','warn'); return; }
   const vals = currentDefaults.values || {};
-  for(const k of ['SERVED_MODEL_NAME','MAX_SEQS','MAX_MODEL_LEN','MAX_BATCHED','PORT','P2P']){
+  for(const k of ['SERVED_MODEL_NAME','MAX_SEQS','MAX_MODEL_LEN','MAX_BATCHED','DSPARK','PORT','P2P']){
     const el = $('f_'+k);
     if(el && vals[k] != null) el.value = vals[k];
   }
@@ -436,6 +451,65 @@ function loadDefaultToForm(){
   $('f_API_KEY').value = '';
   markCtx();
   msg('已把默认启动配置载入表单。API Key 不会回填（留空表示保持当前密钥）；载入只改表单，点「保存」或「保存并应用」后才写入 .env。','info');
+}
+
+function editDefault(){
+  if(applying){ msg('任务进行中，稍后再编辑默认配置。','warn'); return; }
+  defaultEditing = true;
+  renderDefaultEdit();
+}
+
+function renderDefaultEdit(){
+  const source = (currentDefaults.exists ? currentDefaults.values : lastValues) || {};
+  const dflt = {SERVED_MODEL_NAME:'dsv41-flash', MAX_SEQS:'8', MAX_MODEL_LEN:'262144',
+                MAX_BATCHED:'2048', DSPARK:'7', PORT:'8000', P2P:'auto'};
+  const val = k => source[k] != null ? source[k] : (dflt[k] || '');
+  const p2p = val('P2P');
+  const apiMask = source.API_KEY || '（未设置）';
+  const apiPlaceholder = '留空 = 保持当前默认密钥（' + apiMask + '）';
+  const opts = ['auto','off','force'].map(v =>
+    '<option value="'+v+'"'+(v === p2p ? ' selected' : '')+'>'+v+'</option>').join('');
+  $('defaultBody').innerHTML = ''
+    + '<div class="note info" style="margin:0 0 10px">编辑的是默认启动配置快照本身，保存后<b>不会</b>写入当前 .env；需要生效时再点「用默认配置覆盖 .env」→「保存并应用」。API Key 留空表示保持当前默认密钥。</div>'
+    + '<div class="grid">'
+    + '<div class="fld"><label>模型名称</label><input id="df_SERVED_MODEL_NAME" spellcheck="false" value="'+esc(val('SERVED_MODEL_NAME'))+'"><div class="tip">/v1/models 与请求里的 model 字段。</div></div>'
+    + '<div class="fld"><label>并发数</label><input id="df_MAX_SEQS" type="number" min="1" max="32" step="1" value="'+esc(val('MAX_SEQS'))+'"><div class="tip">1–32。</div></div>'
+    + '<div class="fld"><label>上下文大小</label><input id="df_MAX_MODEL_LEN" type="number" min="8192" max="1048576" step="1024" value="'+esc(val('MAX_MODEL_LEN'))+'"><div class="tip">8192–1048576。</div></div>'
+    + '<div class="fld"><label>批量 Token 上限</label><input id="df_MAX_BATCHED" type="number" min="256" max="8192" step="128" value="'+esc(val('MAX_BATCHED'))+'"><div class="tip">256–8192。</div></div>'
+    + '<div class="fld"><label>DSpark 投机 token 数</label><input id="df_DSPARK" type="number" min="0" max="7" step="1" value="'+esc(val('DSPARK'))+'"><div class="tip">0=关闭；1–4=固定草稿；5–7=自适应深度。</div></div>'
+    + '<div class="fld"><label>服务端口</label><input id="df_PORT" type="number" min="1024" max="65535" step="1" value="'+esc(val('PORT'))+'"><div class="tip">1024–65535；8001/8002/8889/5173 已占用。</div></div>'
+    + '<div class="fld"><label>P2P 模式</label><select id="df_P2P">'+opts+'</select></div>'
+    + '<div class="fld"><label>API Key</label><input id="df_API_KEY" type="text" spellcheck="false" autocomplete="off" placeholder="'+esc(apiPlaceholder)+'"><div class="tip">留空 = 保持当前默认密钥（'+esc(apiMask)+'）。</div></div>'
+    + '</div>'
+    + '<div class="actions"><button class="primary" id="btnSaveEditedDefault" onclick="saveEditedDefault()">保存默认配置</button>'
+    + '<button id="btnCancelEditDefault" onclick="cancelDefaultEdit()">取消</button></div>';
+  syncDefaultBtns();
+}
+
+function cancelDefaultEdit(){
+  defaultEditing = false;
+  renderDefault(currentDefaults);
+}
+
+async function saveEditedDefault(){
+  if(!key()){ msg('保存默认配置需要管理密钥：请先在「管理密钥」输入框填入当前 API Key 再重试。','warn'); $('adminKey').focus(); return; }
+  const values = {};
+  for(const k of ['SERVED_MODEL_NAME','MAX_SEQS','MAX_MODEL_LEN','MAX_BATCHED','DSPARK','PORT','P2P']){
+    const el = $('df_'+k); if(el) values[k] = el.value.trim();
+  }
+  const apiKey = $('df_API_KEY').value.trim();
+  if(apiKey) values.API_KEY = apiKey;
+  const btn = $('btnSaveEditedDefault'); if(btn) btn.disabled = true;
+  try{
+    const d = await api('/api/defaults', {method:'POST', headers:headers(), body:JSON.stringify({action:'save_edited', values:values})});
+    defaultEditing = false;
+    renderDefault(d.defaults || {});
+    msg(esc(d.message || '已保存编辑后的默认启动配置。'),'ok');
+    if(!applying) setTimeout(()=>load(true), 500);
+  }catch(e){
+    if(btn) btn.disabled = false;
+    msg('保存编辑后的默认配置失败：'+esc(e.message),'err');
+  }
 }
 
 async function restoreDefaultEnv(){

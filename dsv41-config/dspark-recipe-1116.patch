@@ -1,0 +1,135 @@
+--- serve.sh
++++ serve.sh
+@@ -14,11 +14,12 @@
+ cvd=${CUDA_VISIBLE_DEVICES:-}
+ dry=${DRY:-${DRY_RUN:-0}}
+ for _name in $(compgen -e); do
+-  case "$_name" in VLLM_*|NCCL_*|EXTRA_ARGS|TMP|TEMP|CUDA_CACHE_PATH|FLASHINFER_WORKSPACE_BASE|HF_HOME|HOME|TILELANG_CACHE_DIR|TILELANG_TMP_DIR|TMPDIR|TORCHINDUCTOR_CACHE_DIR|TORCH_EXTENSIONS_DIR|TRITON_CACHE_DIR|VLLM_CACHE_ROOT|XDG_CACHE_HOME|API_KEY|HOST|MAX_BATCHED|MAX_SEQS|PORT|SERVED_MODEL_NAME) ;; *) unset "$_name" 2>/dev/null || true ;; esac
++  case "$_name" in VLLM_*|NCCL_*|EXTRA_ARGS|TMP|TEMP|CUDA_CACHE_PATH|FLASHINFER_WORKSPACE_BASE|HF_HOME|HOME|TILELANG_CACHE_DIR|TILELANG_TMP_DIR|TMPDIR|TORCHINDUCTOR_CACHE_DIR|TORCH_EXTENSIONS_DIR|TRITON_CACHE_DIR|VLLM_CACHE_ROOT|XDG_CACHE_HOME|API_KEY|HOST|MAX_BATCHED|MAX_SEQS|PORT|SERVED_MODEL_NAME|DSPARK) ;; *) unset "$_name" 2>/dev/null || true ;; esac
+ done
+ [[ -z "${MAX_BATCHED:-}" || "$MAX_BATCHED" =~ ^[0-9]+$ ]] || { echo "MAX_BATCHED=$MAX_BATCHED: not an integer" >&2; exit 2; }
+ [[ -z "${MAX_SEQS:-}" || "$MAX_SEQS" =~ ^[0-9]+$ ]] || { echo "MAX_SEQS=$MAX_SEQS: not an integer" >&2; exit 2; }
+ [[ -z "${PORT:-}" || "$PORT" =~ ^[0-9]+$ ]] || { echo "PORT=$PORT: not an integer" >&2; exit 2; }
++[[ -z "${DSPARK:-}" || "$DSPARK" =~ ^[0-7]$ ]] || { echo "DSPARK=$DSPARK: must be 0..7" >&2; exit 2; }
+ case "$layout" in
+   tp4)
+     export CUDA_CACHE_PATH=${CUDA_CACHE_PATH:-/cache/.nv/ComputeCache}
+@@ -92,8 +93,36 @@
+     export VLLM_DEEPSEEK_V41_SWA_META_BATCH=${VLLM_DEEPSEEK_V41_SWA_META_BATCH-1}
+     export VLLM_DEEPSEEK_V41_WO_A_GROUPED_GEMM=${VLLM_DEEPSEEK_V41_WO_A_GROUPED_GEMM-1}
+     export VLLM_DSPARK_ADAPTIVE_DEPTH=${VLLM_DSPARK_ADAPTIVE_DEPTH-/opt/assembly/plugin/vllm_sm80/models/deepseek_v41/dspark_depth_policy.json}
+-    export VLLM_DSPARK_DEPTH_HINT=${VLLM_DSPARK_DEPTH_HINT-'full=7,5;base=5,5'}
++    # [dspark-config-1116] the DSPARK block below sets the depth hint.
+     export VLLM_DSPARK_PER_K_WIDTH=${VLLM_DSPARK_PER_K_WIDTH-1}
++    # [dspark-config-1116] DSPARK: 0=off, 1-4=fixed draft width, 5-7=adaptive.
++    # The adaptive_k.by_load array is the hard upper bound for the load-aware
++    # width, so a smaller DSPARK must cap it; the depth hint lists widths that
++    # adaptive_k captures graphs for. Values below 5 skip the adaptive path
++    # (its drafter floor is 5) and the row-mask policy.
++    dspark=${DSPARK:-7}
++    if [ "$dspark" -ge 5 ]; then
++      case "$dspark" in
++        7) _dspark_by_load='[7,5,5,5,5,5,5,5,1,2,3,4,5]' ;;
++        6) _dspark_by_load='[6,5,5,5,5,5,5,5,1,2,3,4,5]' ;;
++        5) _dspark_by_load='[5,5,5,5,5,5,5,5,1,2,3,4,5]' ;;
++      esac
++      case "$dspark" in
++        7) _dspark_hint='full=7,5;base=5,5' ;;
++        6) _dspark_hint='full=6,5;base=5,5' ;;
++        5) _dspark_hint='full=5,5;base=5,5' ;;
++      esac
++      export VLLM_DSPARK_DEPTH_HINT=${VLLM_DSPARK_DEPTH_HINT:-$_dspark_hint}
++      _dspark_spec=$(printf '{"method":"dspark","num_speculative_tokens":%s,"adaptive_k":{"by_load":%s,"draft_by_load":true},"enable_adaptive_verification":false}' "$dspark" "$_dspark_by_load")
++    else
++      export VLLM_DSPARK_DEPTH_HINT=
++      export VLLM_DSPARK_ADAPTIVE_DEPTH=
++      if [ "$dspark" -eq 0 ]; then
++        _dspark_spec='None'
++      else
++        _dspark_spec=$(printf '{"method":"dspark","num_speculative_tokens":%s,"enable_adaptive_verification":false}' "$dspark")
++      fi
++    fi
+     export VLLM_ENGRAM_PLACEMENT=${VLLM_ENGRAM_PLACEMENT-ram}
+     export VLLM_ENGRAM_ROW_CACHE_GIB=${VLLM_ENGRAM_ROW_CACHE_GIB-0}
+     export VLLM_EXL3_EXPERTS_CONTIGUOUS=${VLLM_EXL3_EXPERTS_CONTIGUOUS-1}
+@@ -135,7 +164,7 @@
+       --tool-call-parser deepseek_v41 \
+       --override-generation-config '{"temperature":1.0,"top_p":1.0}' \
+       --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[2,3,4,5,6,8,9,10,12,14,15,16,18,20,21,24,25,28,30,32,35,36,40,42,48]}' \
+-      --speculative-config '{"method":"dspark","num_speculative_tokens":7,"adaptive_k":{"by_load":[7,5,5,5,5,5,5,5,1,2,3,4,5],"draft_by_load":true},"enable_adaptive_verification":false}' \
++      --speculative-config "$_dspark_spec" \
+       --prefill-chunk-with-decodes 512 \
+       --exclude-tools-when-tool-choice-none \
+       --tensor-parallel-size 4 \
+--- start.sh
++++ start.sh
+@@ -339,6 +339,7 @@
+ # entry and start.sh then clear VLLM_DSPARK_ADAPTIVE_DEPTH and run the boot
+ # check without its draft-counter checks.
+ drafting_off() {
++    case "${DSPARK:-}" in 0|off|none) return 0 ;; esac
+     local -a args
+     local i value
+     read -ra args <<< "${EXTRA_ARGS:-}"
+@@ -356,6 +357,7 @@
+ # With drafting off, the settings that only the drafter reads are cleared.
+ drafting_off_clear() {
+     export VLLM_DSPARK_ADAPTIVE_DEPTH=
++    export VLLM_DSPARK_DEPTH_HINT=
+ }
+ 
+ # EXTRA_ARGS adds options to the server's command line. It may not set an
+@@ -576,7 +578,7 @@
+ # The environment of the container's entry (docker/entry.sh) and the image's
+ # serve.sh: the in-container location, then every setting of yours they read.
+ CONTAINER_KEYS="P2P P2P_PREBUILT P2P_CHECK_CACHE CUDA_VISIBLE_DEVICES API_KEY EXTRA_ARGS MAX_BATCHED
+-MAX_SEQS SERVED_MODEL_NAME NEED_RAM_GIB"
++MAX_SEQS SERVED_MODEL_NAME NEED_RAM_GIB DSPARK"
+ 
+ container_env() {
+     local k
+@@ -623,6 +625,13 @@
+ container_args() {
+     local envfile="$1" mounts=()
+     mapfile -t mounts < <(model_mounts ro)
++    # [dspark-config-1116] a patched host serve.sh adds the DSPARK knob; mount
++    # it over the image's release copy only when the setting is present.
++    if [ -n "${DSPARK+x}" ]; then
++        grep -q 'dspark-config-1116' "$SCRIPT_DIR/serve.sh" || \
++            die "DSPARK is set but this checkout's serve.sh does not carry the DSPARK patch"
++        mounts+=(-v "$SCRIPT_DIR/serve.sh:/opt/recipe/serve.sh:ro")
++    fi
+     CRUN=(docker run -d --name "$CONTAINER_NAME" --label "$LABEL=$SCRIPT_DIR"
+         --user "$(id -u):$(id -g)" --workdir /cache
+         --gpus all --shm-size "$SHM_SIZE" --memory "$MEM_LIMIT" --memory-swap "$MEM_LIMIT"
+@@ -652,10 +661,13 @@
+ # Engram placement it shows is the launch's default: the entry decides auto at
+ # start, as the preflight line above says, and adds that decision.
+ dry_serve() {
+-    local envfile="$1"
++    local envfile="$1" mounts=()
++    if [ -n "${DSPARK+x}" ]; then
++        mounts+=(-v "$SCRIPT_DIR/serve.sh:/opt/recipe/serve.sh:ro")
++    fi
+     if command -v docker >/dev/null 2>&1 && container_image_present; then
+         docker run --rm --name "$CONTAINER_NAME-dry" --label "$LABEL=$SCRIPT_DIR" \
+-            --env-file "$envfile" -e DRY=1 --entrypoint /bin/bash "$IMAGE" /opt/recipe/serve.sh
++            --env-file "$envfile" -e DRY=1 "${mounts[@]}" --entrypoint /bin/bash "$IMAGE" /opt/recipe/serve.sh
+     else
+         log "  (the image is not here: this checkout's serve.sh, which the image carries)"
+         env -i PATH="$PATH" $(grep -E '^(LAYOUT|HOST|PORT)=' "$envfile") DRY=1 bash "$SCRIPT_DIR/serve.sh"
+--- docker-compose.yml
++++ docker-compose.yml
+@@ -80,8 +80,12 @@
+     environment:
+       RECIPE_CACHE_ROOT: /cache
+       TMPDIR: /cache/tmp
++      # [dspark-config-1116] DSpark 投机 token 数（0=关闭，1-4=固定，5-7=自适应）
++      DSPARK: ${DSPARK:-7}
+     volumes:
+       - ./docker/prepare.sh:/recipe/prepare.sh:ro
++      # [dspark-config-1116] 宿主 serve.sh 提供 DSPARK 开关，覆盖镜像内的 release 副本
++      - ./serve.sh:/opt/recipe/serve.sh:ro
+       - ./docker/entry.sh:/recipe/entry.sh:ro
+       - ./boot_check.py:/recipe/boot_check.py:ro
+       - ./p2p_check.py:/recipe/p2p_check.py:ro

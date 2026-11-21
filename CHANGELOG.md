@@ -1,5 +1,85 @@
 # 更新日志
 
+## 2026-11-21 [gpu-kpi-single-1121] GPU 概览页再把「内存」并进同一张卡——传感器类 KPI 全放一堆（页面 r65）
+- 需求：① 用户问「红框里的内容跑哪儿去了」（答：整体搬到了新增的「GPU 概览」标签，仪表盘该位置留注释）；② 传感器监控的内容可以放一堆 —— 于是把上次留下的**内存卡也并进同一张卡**，本页只剩一张卡。
+- **形态**：一张 `kpi-card` 里四个等分分区 `显存 / GPU 利用率·CPU / 显卡功耗·温度 / 内存`，分区之间竖线分隔；卡内分区共用外框（各自不再带圆角/边框，内边距由 `.kpi-sec` 给）。
+- **一个 id 都没改**：四个分区沿用原卡片 id（`dashKpiGpuMem` / `dashKpiUtil` / `dashKpiPowerTemp` / `dashKpiMem`），内部所有数值与徽章 id 全部保留——`refreshDashboard` 等写入方按 id 取值，取数、500ms/2s 轮询、看门狗、导出链路**零改动**；本页零新增接口零新增定时器。
+- **布局**：KPI 行仍用 flex（合并卡 `flex:1 1 100%` 独占整行）。任一分区被「显示设置」隐藏后，其余分区自动平分整行——不会在栅格里留下同宽空槽。
+- **显示设置（dash-prefs）**：四个 key 全部保留、`localStorage.dashHiddenBlocks` 无需迁移；**四区全隐时整张卡一并收掉**（`dashPrefsApply` 的收起条件从「三块」扩到四区，与 `kpiKeys` 同组）；只隐某一块时其余三块各 ~416px。页面副标题补一行「传感器汇总 · 一张卡四分区」，兜底条与页脚说明同步改成「四个分区」口径。
+- **窄屏**：`<1024px` 四分区改上下堆叠（竖线换横线）；整行同时也是上下排（合并卡独占一行，不再有侧边内存卡被 `stretch` 拉出大片空白的问题）。
+- **实测**（Chromium + 真实载荷）：1400px → 合并卡 1248×161，四区各 311/312/312/312；1023 / 900 / 700px → 四区堆叠（104/94/97/84px）；隐藏中间区 → 三区各 ~416 且只剩两条隔线；仅隐内存区 → 其余三区各 ~416；四区全隐 → 整卡收起、兜底条出现；恢复默认后全部复原。
+- 回归：`node tests/pages.test.js index.html` **场景失败数 0**（dash-prefs 6 条场景全绿，含「KPI 全隐 → `dashKpiRow` 收起」「全部隐藏 → 兜底条与入口不自锁」）。
+- 发布（已上线 .127）：`scp` 到 `/tmp` → 远端 sha256 比对 → 备份 `index.html.bak-gpu-kpi-single-1121` → 替换 → `dsh-console` **MainPID 1696 未变**（前端改动刷新即生效，按 docs/PATCHES.md 口径不重启）；线上实取 832KB 级别页面、`PAGE_VERSION=20261121-r65`，浏览器实测「GPU 概览」四区渲染正常（显存 `316.5/320 GB`、功耗 `183 W`、内存 `84%`）。
+
+## 2026-11-21 [gpu-kpi-merge-1121] GPU 概览页三张 KPI 卡合并成一张卡（页面 r64）
+- 需求：把显存 / GPU 利用率·CPU / 显卡功耗·温度 这三张红框卡做成**一张**卡（内存卡仍独立）。
+- **做法**：三块内容原样搬进同一个 `.kpi-card`（`dashKpiTriCard`），成为卡内三等分的分区 `.kpi-sec`，分区之间一条竖分隔线；外层卡去掉内边距（否则分隔线会与外框内边距叠出双层留白），内边距改由分区给。内存卡保持独立卡片。
+- **一个 id 都没改**：三个分区沿用原卡片 id（`dashKpiGpuMem` / `dashKpiUtil` / `dashKpiPowerTemp`），内部所有数值与徽章 id（`gpuMemory` / `gpuMemoryBar` / `gpuUtil` / `gpuPower` / `gpuTemperature` / `gpuDetail` / `powerTempDetail` / `memUtil` …）全部保留——`refreshDashboard` 等写入方按 id 取值，**取数、500ms/2s 轮询、看门狗、导出链路零改动**。
+- **KPI 行由 tailwind 栅格改 flex**：合并卡 `flex:3`、内存卡 `flex:1`，宽度比例与合并前的「三张 : 一张」一致。改成 flex 是为了边界状态：栅格里隐藏一个格子必然留下同宽空槽，flex 下被隐藏的那张自动让位、剩下的吃满整行。
+- **显示设置（dash-prefs）照旧逐块可控**：三个 key（`kpi.gpumem` / `kpi.util` / `kpi.powertemp`）全部保留，`localStorage.dashHiddenBlocks` 无需迁移；三块全隐时整张合并卡一并收掉（`dashPrefsApply` 里加了一条 `dashKpiTriCard` 收起逻辑，与 `dashKpiRow` 同一套边界处理）；只隐内存卡时合并卡吃满整行。分组名从「GPU 概览 · KPI 卡」改为「GPU 概览 · KPI」，描述里写明各块是合并卡的第几区。
+- **两条边界铰到实测才发现的问题**：① 首块（显存区）被隐藏后，第二块的 `border-left` 就贴在卡片外框上，看起来像多画了一条竖线——由 `dashPrefsApply` 打的 `kpi-sec-first-hidden` 类精确压掉这一条，其余分区之间的隔线不受影响；② `<1024px` 时若仍左右并排，合并卡堆叠后很高、内存卡只有四行却被 `stretch` 拉到同高，右侧空一大片（截图实锤「像坏掉了」）——现窄屏整行也改上下排，内存卡落到合并卡下方、吃满宽度；卡内三块同时改上下堆叠（竖线换横线），否则每块只剩 ~180px、`GPU0 46W · 25°C / 显存 40°C` 这种徽章会被挤成多行把卡片撑高。
+- **实测布局**（Chromium，真实载荷）：1400px 宽 → 合并卡 910×161（三区各 ~303），内存卡 329×161；1023 / 900 / 700px → 整行上下排、合并卡三区堆叠（104 / 94 / 97px），内存卡 85px 吃满宽度。隐藏中间区 → 两区各 ~453 且只剩一条隔线；仅隐内存卡 → 合并卡 1248px 吃满整行；三块全隐 → 合并卡收起；四张全隐 → 兜底条出现；恢复默认后全部复原。
+- 回归：`node tests/pages.test.js index.html` **场景失败数 0**（dash-prefs 的 6 条场景全绿，含「KPI 全隐 → `dashKpiRow` 收起」「全部隐藏 → 兜底条与入口不自锁」，注册表 id 命中检查未报 `miss`）。
+- 零后端改动、无需重启控制台：`index.html` 每请求读盘，刷新即生效（`PAGE_VERSION=20261121-r64`）。
+
+## 2026-11-21 [gpu-overview-1121] 仪表盘顶部四张 KPI 卡独立成「GPU 概览」标签（页面 r63）
+- 需求：把仪表盘顶部红框那四张 KPI 卡（GPU 显存 / GPU 利用率·CPU / 显卡功耗·温度 / 内存）做成一个标签。
+- **做法（纯前端搬移，不动数据链）**：导航在「仪表盘」右侧新增标签「GPU 概览」（`data-tab="gpuoverview"`），四张卡连同逐卡徽章（GPU0/1/2/3 的 `7% · 52.3/80GB`、`47W · 26°C / 显存 41°C`）DOM **原样**迁进 `#tab-gpuoverview`，**元素 id 一个没改**。
+- **为什么取数/轮询零改动**：所有写入方都是按 id 取值（`refreshDashboard`/`_doRefreshDashboard`、`renderEnergyCard`、`updateHdrFromGpu` …），而 `startDashboardTimers()` 无条件启动、不判当前激活标签——所以切到本页**不额外发任何请求**，数值是同一份（stats 500ms / gpu_info 2s），切回仪表盘也连续。本页零新增接口、零新增定时器、零后端改动。
+- **进导航即生效**：`switchTab` 按 `data-tab` 找 pane、按 `data-tab` 打高亮，无需改逻辑；`⚙ 设置`（tab-prefs）弹窗按 `.nav-tab[data-tab]` 枚举，新标签自动出现在勾选列表里，可单独隐藏（隐藏只设导航项 `display:none`，pane 不动，取消勾选即原样恢复；仍有「至少保留一个」防自锁）。
+- **与「显示设置」（dash-prefs）对齐**：四张卡的 key/id（`kpi.gpumem` / `kpi.util` / `kpi.powertemp` / `kpi.mem`）**全部保留**——存量的 `localStorage.dashHiddenBlocks` 继续生效、不做迁移；只把弹窗里的分组名从「KPI 卡」改成「GPU 概览 · KPI 卡」并补上描述里的归属标签。`#tab-gpuoverview` 页头就地再给一个「显示设置」入口，并新增 `gpuKpiAllHiddenBar` 兜底条（四张全隐时出现 + 「恢复显示」按钮，由 `dashPrefsApply` 置显隐）——本页于是和仪表盘同样是「两处入口，不会自锁」。
+- **CSS**：`#tab-dashboard` 的紧凑化选择器（`.mb-6`/`.gap-4`/`.mt-2`）扩成 `#tab-dashboard, #tab-gpuoverview`，否则四张卡回到 tailwind 原始 margin/gap，观感与改造前不一致；`#tab-dashboard` 1280px 的「Token 卡占 3/4 列」比例保留（只是删掉已失效的「与『内存』卡逐列对齐」注释——`内存` 卡已不在本页）。
+- **导航排版（本轮验证中实测发现并修掉的真缺陷）**：17 个标签在 1280px 内容宽里放不下，第一版只给 `.nav-tab` 加了 `flex:none`/`nowrap`，漏了齿轮 `.nav-prefs`——它被挤到 45px 宽后「⚙ 设置」竖排成三行（自然高 82.5px），flex 的 stretch 把整条导航从 69px 顶到 84px，连带**所有标签一起变高**（1287 / 1500 / 1920 三种视口都复现，截图为证）。修法三条：① `.nav-prefs` 同样 `flex:none` + `white-space:nowrap`，两侧都钉住不压缩；② 标签密度收紧到 `padding:12px 10px` / `font-size:13px`（实测宽度合计 1191.8 + 齿轮 = 1206.7，1280 内容宽余量 ~25px；保持 14px/20px 则合计 1438px、超 206px），导航现在 47px，比改动前的 69px 更矮——那 69px 本来就是旧版 15 个标签被挤压后两行文本撑出来的；③ `.nav-inner` 加 `overflow-x:auto`（滚动条隐藏，同 r58 页头胶囊手法）作为窄窗口兜底：<1280px 时宁可横向滚动，也不让标签折行把导航高度随窗口宽度跳变（旧版 1200px 视口导航就是 90px 的三行形态）。
+- **仪表盘侧**：只留下一条指向注释（原位置不再渲染 KPI 行），其余区块与顺序不变；`dashKpiRow` 这个 id 沿用（dash-prefs 注册表与 `tests/pages.test.js` 都以此为契约，改名要同步改那两处，故不动）。
+- 回归：`node tests/pages.test.js index.html` **场景失败数 0**（含 dash-prefs 全部 6 条场景：未配置全显示 / 单区块隐藏 / KPI 四张全隐→`dashKpiRow` 收掉 / Token+能耗同隐→整行收掉 / 全部隐藏→兜底条出现且入口不被藏 / 脏配置过滤），dash-prefs 的注册表 id 命中检查未报 `miss`（说明四张卡仍在 DOM 里、只是换了页签）。
+- 零后端改动、无需重启控制台：`index.html` 每请求读盘，浏览器刷新即生效（`PAGE_VERSION=20261121-r63`）。
+
+## 2026-11-17 [prefill-total-row-1117] 并发请求卡「预填充中」的 token 总数改成按各自请求算（进度条不再失准，页面 r62）
+- 现象（用户报）：并发请求卡里每条「预填充中」行显示的 `已算 / 总数 tok 待算`，总数**都一样**且随上一批请求完成而变；进度条于是"不正常"——短请求一进来就 100%，长请求永远走不到头，谁也看不出这一行到底还要算多少。
+- **根因**：vLLM 路径的总量取的是「上一批 prefill 的平均值」（`rt.lastPrefillUncached || avgUncachedTokens`），不是这一条请求自己的 prompt。并发时各请求 prompt 长短相差几十倍（实测线上 156k–312k token 混跑），同一个平均总量对每一行都是错的。SGLang 路径虽用 `e.promptTokens`，但 ① 字符估算系数一律 0.9 tok/字符（英文/代码 prompt 高估 ≈3.6×）；② 只认 `messages` 字段，`/v1/completions`（`prompt`）、`/v1/responses`（`input`）与 `tools` 定义一律估出 0 → 总量 0 → 前端连进度条带「tok 待算」都不显示；③ 并发时每请求日志 `#cached-token` 真值配不上组，回落"全局命中率 × prompt"，对 0 命中的新请求是错的。
+- **口径统一到一个入口 `resolvePrefillTotalUncached()`（vLLM / SGLang 两条路径共用）**：总量 = 本请求 prompt − 命中估算。① 有本请求 prompt（代理 tee 在转发时捕获的 body）→ 用它，**绝不拿批次平均值冒充**；② 命中扣减优先本请求真值（引擎每请求记录 / 日志 `#cached-token`），无真值按「近 1h 逐请求命中率中位数」近似（前端标「估」）；③ 直连后端（不经 8889、没有 tee 条目）才回落聚合平均值，并**冻结首见值**（分母不再随批次完成跳动）；④ 有 prompt 时总量至少 1（全命中也不给 0，避免前端 0/0 整条进度条消失）。
+- **命中系数为什么取中位数 `recentPerReqCacheRatio()`（三选一，都实测过 .127）**：① 引擎累计命中率（`prompt_tokens_by_source`）混着历史流量形态，且是"总量平均"，不是单请求预期；② 近 1h **token 加权**命中率同样被少数大 miss 拉偏——实测 97.5%，而典型请求（prompt 240k）真值 99.8%：拿 97.5% 摊 24 万 token 会凭空多出近 6000 token 假待算量，进度条爬一格就进 decode；③ 近 1h **逐请求命中率中位数**（本实现）= 实测 99.7%（p10 97.3% / p90 99.92%）→ 典型 240k prompt 待算 ≈ 700，与引擎实算量同量级。单条请求仍可能整段 miss（全新 prompt 真值 0 命中）：此时估算偏小，由 `growPrefillTotalWhilePrefilling()` 用实测已算量把分母顶上去自校正——**宁可低估（能自愈），绝不把"平均 miss"当每一条都得算**。读法与「0 命中占比」徽标同一手法：只 tail 1MB、20s 结果缓存、脏时钟记录剔除；无文件/不足 3 条记录 → undefined，回落引擎累计口径。
+- **行 → 本请求 tee 条目**：新增 `liveIndexByCrid()`（每拍建一次）+ `liveEntryForRow()`，按 `boundLive → crid → taskId→__taskCrid→crid` 三级绑定取该行所属请求的 Live 条目（`promptTokens`）；直连流量返回 null，如实回落聚合口径，不编造。
+- **prompt token 估算重做 `estimatePromptTokens()`**：吃进 `messages`（含多模态 parts 与 tool_calls arguments）/`prompt`/`input`/`system`/`tools` 五类字段；系数改为 CJK 0.7 / 其余 0.25（与 `estimatePieceTokens` 同源，英文≈4 字符/token）。
+- **prompt token 真值补口 `refreshPromptTokens()`**：旧实现只打 SGLang 的 `/v1/messages/count_tokens`，vLLM 上该路径 404 → 永远停在字符估算。现按序尝试 ① `/v1/messages/count_tokens`（SGLang）② `/tokenize`（vLLM 官方口，`{"count": n}`，支持 messages 或 prompt），首个成功即止；串行而非并发双打（多打一次就是多 tokenize 一遍 prompt）。容器化引擎带鉴权时自动带 `Authorization`（复用 `modelDetailModule.engineHeaders`，与 `/v1/models` 探测同源）。
+- **大 prompt 不烧引擎 CPU**：实测 `/tokenize` 延迟随长度线性（10k 字符 ≈30ms、65k ≈140ms、222k ≈430ms），线上 prompt 常年 15–30 万 token，每条多一次 0.5–1.3s 的 tokenize 会占住引擎 API server 的串行 CPU，6 并发就是数秒额外排队——拿进度条精度换吞吐不值得。故**只对估算 ≤16k token 的请求**取引擎真值（延迟 <100ms），大 prompt 用字符估算（前端标 `≈`），真值改由**回包 `usage.prompt_tokens` 补**（引擎自己算的，零额外成本；`teeSseStream`/`teeJsonStream` 在 `choices` 判空之前处理 usage 帧——usage 帧通常 `choices: []`，顺序错了会整帧丢弃）。
+- **已算量计时锚**：预填充行首次被观察到处于 prefill 的时刻（`ppStartAt`/`_ppStartAt`）取代「自出生起算」的 `liveElapsed`/`elapsed`。旧实现按出生起算含排队几十秒，分摊速率 × 排队时长直接把已算量顶到总量 → 进度条一开就 100%（并发场景尤甚）。
+- **自校正**：仍在预填充却 `done ≥ total` ⇒ 总量被低估，把分母抬到 `done / 95%`，进度条不会在预填充中途钉死 100% 干等；进入 decode 后仍由"冻结为终值"接管。引擎每请求真值行（`prefill_exact`）不抬。
+- **诊断字段**（前端不消费，curl 排障）：`prefill_total_src`（`row` 本请求 prompt / `agg` 聚合兜底 / `eng` 引擎真值）、`prefill_prompt_tokens`（该行请求的 prompt token 数）。
+- **前端（页面 r62）**：预填充行 meta 现在同时给两个数——`prompt 10,361 tok`（该请求自己的输入长度，可与 API 回包 `usage.prompt_tokens` 对上；字符估算时带 `≈`，别让人拿估算值去逐字对数）与 `32 / 34 tok 待算`（进度条分母）；decode 行同样带 `prompt N tok`。进度条与 meta 都挂 tooltip 写明口径（prompt × (1−近期中位命中率)、实测已算量如何分摊、未命中时会自动抬分母）。GPU 排队·处理卡里的预填充块（同一套 `prefill_total_uncached/done`）随之一起修正。
+- 回归：`unit 101/0`（存量断言同步：`estimatePromptTokens` 多模态 parts 由 90 改为 25，系数变更如实改写）；`pages 0 失败`（新增场景：并发两条预填充请求 4000/60000 → 分母各自出现、批次平均值 1200 不得成为分母、进度条宽度 25% / 2%、`prompt 4,000 tok` / `prompt 60,000 tok` 可见、tooltip 标「本请求自身口径」；**变异自测**：把 meta 里的 prompt 段删掉 → 场景变红）；新增集成回归 `tests/prefill-total.test.js`（`node tests/prefill-total.test.js`）**8/0**——从 `server.js` 整段切出 `computeConcurrencyDetails` / `buildSglangActiveRequests` 在 vm 里喂合成 metrics + 合成 live 流跑真函数，覆盖：代理并发各行按自身 prompt（4000/60000）、1s 内不得到 100%、守恒分摊不越界、直连流量聚合兜底且多拍不跳、引擎真值 20000−5000=15000、decode 行 30000/30000 冻结、SGLang 同口径 + `#cached-token=0` 真值不得被全局命中率错减。**变异自测**：把 vLLM 总量改回 `rt.lastPrefillUncached || avgUncachedTokens` → 立刻 2 条变红（"短请求总量 1200，应为 4000"、"decode 行总量应 30000，实得 1200"），恢复后 8/0。
+- **部署（已上线 .127）**：按 09-19 纪律走 `scp /tmp` → 远端 `node --check` → 备份 → 替换 → `systemctl --user restart dsh-console`。`server.js` 四次迭代（batch-average→累计命中率→中位命中率→usage 补真值 + 大 prompt 不 tokenize），备份 `server.js.bak-prefill-total-1117` / `.r1` / `.r2` / `.r3`、`index.html.bak-prefill-total-1117` / `.r2` / `.r3`，控制台 MainPID 4054843；`index.html` 每请求读盘（817,447 字节，`PAGE_VERSION=20261117-r62`），刷新即生效。**引擎 pid 3884968 / 5 个 Worker 全程未变**（`KillMode=process`）。
+- **上线验证（真实引擎 + 真实代理链）**：① `/tokenize` 在这台引擎可用且免鉴权（`{"count": N}`）；② 并发三发（367 / 2551 / 9271 token）：三行总量分别为 **11 / 72 / 263**（各自 prompt × (1−中位命中率)，互不相同；旧口径三行同一个批次平均值），`prefill_prompt_tokens` 与引擎 tokenize 真值逐个相等（367 / 2551 / 9271）；③ 直连流量仍标 `agg` 并冻结；④ decode 行冻结为 `N / N` 不再归零；⑤ 近 1h 中位命中率实测 0.997（p10 0.973 / p90 0.9992），典型 240k prompt 的待算量 ≈ 700，与引擎 `prompt_tokens_by_source` 的未缓存增量同量级；⑥ 门控生效：小 prompt（1589 token）行走 `row`+`exact=true`（与回包 usage 逐字相同），大 prompt（39629 token）行走 `row`+`exact=false`（字符估算 ≈52802，不调 /tokenize），同一 prompt 再发一次后引擎回包 usage 把该行补成 `exact=true / 39629`；⑦ 两条内容不同的大 prompt 连发，第二行 prompt 为 27570（本请求估算），未串到第一条的 35193 —— 行↔请求归属未因新增 prompt 字段而错位。
+- 回滚：`server.js.bak-prefill-total-1117`（首版）+ `index.html.bak-prefill-total-1117`（首版）；无配置文件、无落盘数据、无新增接口、无新增依赖（只多一次引擎 `/tokenize` 调用，tokenize 本身是毫秒级）。
+
+## 2026-11-16 [pd-gpuw-1116] 预填充/输出走势图新增 3/10/30/60 分钟窗口 + GPU 总功耗曲线（页面 r61）
+- 需求：仪表盘「预填充 → 输出 token 走势」① 增加 3 / 10 / 30 / 60 分钟显示长度；② 增加一条 GPU 总功耗曲线。
+- **窗口切换**：`PD_WINS` 四个档位（与两张 GPU 曲线卡同一套按钮样式与交互），存 `localStorage.dsh_pd_win`，**缺省 3 分钟 = 改造前的行为**（存量使用者无感）；X 轴刻度步长随窗口 30s / 120s / 300s / 600s（固定 30s 的话 1 小时窗口会塞 120 个标签糊成一团）。
+- **服务端裁剪（顺带的性能修复）**：`/v1/internal/pd-series` 新增 `?win=`（钳 30–7200s，窗口外多带 10s 让首点落在左沿）。此前每次把 2 小时 **7200 点整包**发给 500ms 轮询（约 180KB/次 ≈ 360KB/s，白耗浏览器与服务端）；选 3 分钟窗口后只发 180 点，**响应量降一个数量级**。
+- **GPU 总功耗曲线**：后端新增 `gpuTotalPowerSeries()`——把 `__gpuPowerHistory`（与硬件监视页「GPU 功耗曲线」卡同源同拍）里**全部卡**同一秒的 `power.draw` 相加 = 该秒 GPU 总功耗；`wall_w` = 全卡 `power.limit` 合计（静态帧未就绪为 `null`，**不拿 300W×卡数 之类的估算冒充真墙**）。口径写死：**只算 GPU**，与能耗页「整机估算总功耗」是两本账，所以曲线叫「GPU 总功耗」而不是「整机功耗」。
+- **缺卡不补**：某秒只有 n 张卡有值就只加这 n 张，并把 n 一并带回（曲线会塌一小截，宁可显小也不拿旧值补，09-22 铁律）；一秒一个有效值都没有就不落点。
+- **三条曲线三条轴**：左轴预填充（蓝 tok/s）、右轴输出（橙 tok/s）、右轴第二列 GPU 总功耗（绿 `#10b981` W）。**刻意分两列**而不是挤在同一列——橙色读作 tok/s、绿色读作 W，单位混读比没有轴更糟。输出/功耗轴都用 **p95 稳健刻度**（窗口内一次突发尖峰不该把常态曲线压扁，超刻度值钳顶）。
+- **功耗墙**：虚线 + 角标只在数据爬到墙 50% 以上才上图（与硬件监视页「GPU 功耗曲线」卡同一条哲学：怠载几十瓦的起伏不该被上千瓦的墙定档压平），平时墙值与「为何不上图」写进图例 tooltip。
+- **诚实性**：三条线同走 EMA(α=0.3) 因果平滑、缺口 >3s **只重置基线**（沿用本卡既有约定：跨缺口直连，断线留白语义只属于 GPU 曲线卡，两处刻意不同）；`0` 照画（引擎/GPU 空载的真实值），缺口不落 0。
+- 回归：unit 93/0（+6：全卡相加与 n / 缺卡显小 / 无有效值不落点 / 垃圾帧不炸 / 墙合计 850 / 无墙 null）；pages 场景失败数 0（+4：默认 3 分钟 + 绿线第三轴 W 刻度 + 墙线角标、切 10 分钟取数与刻度不糊、关掉绿线与绿轴消失且主力两线受影响=0、怠载墙线不上图）。**做了 3 组变异自测**：不画绿线 / 去掉墙 50% 门限 / 忽略窗口参数，各自让对应场景变红。
+- 同一环境下 PITFALLS 记录一条测试坑：`toLocaleTimeString([], …)` 在 Node 桩里是 en-US，输出带 `AM/PM`，断言若按 `HH:MM:SS` 精确匹配会假失败；且仪表盘 500ms 轮询会重复重画，记录器是累加的，断言时间刻度必须**去重**后计数。
+- 部署（已上线 .127）：先与线上 diff（无分叉，仅本次改动）→ scp `/tmp` → 远端 `node --check` → 备份 `server.js.bak-pd-gpuw-1116` / `index.html.bak-pd-gpuw-1116` → 替换 → `systemctl --user restart dsh-console`（MainPID 387554，**引擎 3868301 未变、5 个 Worker 都在**）。
+- 上线验证：`PAGE_VERSION=20261116-r61`；`/v1/internal/pd-series?win=180` 返回 `{now_s, points, power, wall_w, win_s}`，4 张卡总功耗实测 ≈ **908 W**（`n:4`、`wall_w=1200` = 4×300W），`win=3600` 同样正常；**响应体 996 字节**（改造前 7200 点整包 ~180KB）；真实浏览器实测：默认 3 分钟 → 绿线与右轴第二列 W 刻度（0W/306W/612W/918W/1.2kW）同屏、墙线角标「全卡功耗墙 1200 W」在数据达墙 50% 以上时上图；点「10 分钟」→ 副标题与取数窗口同步、时间刻度变 120s 一格且不糊；取消「总功耗」→ 绿线/绿轴/绿图例一起消失、蓝橙两线不变，再勾回立即恢复。
+- 回滚：`server.js.bak-pd-gpuw-1116` + `index.html.bak-pd-gpuw-1116`；无配置文件、无落盘数据。
+
+## 2026-11-16 [gpu-tokcurve-1116] GPU 温度 / 功耗曲线新增「token 生成吞吐」叠加橙线（页面 r60）
+- 需求：在「GPU 温度曲线」「GPU 功耗曲线」两张卡里加一条生成吞吐曲线——此前只能两张卡来回切、靠时间轴脑补「温度/功耗爬到哪儿时产出是多少」。
+- **零新增采样**：数据源直接复用仪表盘 PD 动态图已在用的 `global.__pdSeries` 逐秒桶（ticker 每秒把各端口 `lastSecond.tokens` 累加进该秒桶，见 `samplePortMetrics` 尾部），后端随 `gpu-temp` / `gpu-power` 载荷下发成 `tokg` 子序列（`points[].v` = 该秒全部实例生成 token 数 ≈ tok/s；统计在**原始逐秒桶**上算、抽稀到 ≤300 点，与温度/功耗主序列同一套手法）。因此零新增 nvidia-smi、零新增引擎请求，且与 PD 图**同源同色**（`#fb923c`），不会出现「同一个吞吐两处数字打架」。
+- **前端两卡共用一个 `drawGpuTokOverlay`**（不各写一份，免得口径漂移）：右轴独立缩放（0 起、**p95 稳健刻度**——窗口内一次突发尖峰不该把常态曲线压扁，超刻度值钳在顶端，与 PD 图双轴同一条理由）；橙线画在网格/阈值线之后、逐卡序列之前（它是背景参照，不盖主曲线，也顺带让「最后 N 组 stroke = 逐卡序列」的既有绘制断言口径不变）；开关存 `localStorage.dsh_gpu_temp_tok` / `dsh_gpu_pow_tok`（**缺省开**，需求就是加这条线）；图例给 现值/峰（含时刻）/均，卡内 meta 写明口径，卡片标题副行也标出橙线。
+- **诚实性口径（09-22「宁返 null」铁律的镜像）**：`0` 是**真实测量值**（引擎在跑但这一秒没吐 token，如空转/排队中）→ 照画在 0 上；**缺桶才是缺口**（引擎没起 / ticker 没采到）→ 断线留白、不拿 0 顶替。两者绝不能混：把 0 当缺口会抹掉「确实卡住了」的证据，把缺口画成 0 会造出「吞吐归零」的假象。无任何采样时图例写「无采样（引擎未起 / ticker 未采到）」，不以 0 冒充。
+- **同批修 ticker 侧一个「同一秒重复计数」缺陷**：PD 桶此前只要 `tk.lastSecond` 存在就累加；采样抖动让同一秒跑两轮时，第二轮因 `now - tk.lastTime < 500` 不换 `lastSecond`，却仍把**上一帧** tokens 再加一遍 → 该秒桶吞吐虚高一倍（PD 图与橙线一起虚高）。现按 `lastSecond.at` 新鲜度 ≤3s 才计入，陈旧帧跳过 = 该秒不建桶（曲线断线留白）。
+- **回归**：unit 87/0（+10 新组 10b：窗口过滤/抽稀 ≤300、`0` 保留成点、缺桶不造点、统计在原始桶上（单桶 5000 尖峰不被抽稀抹平）、非数值/负数不冒充、空 `__pdSeries` 不报错、payload 口径字段、`gpuTempPayload.tokg` 与主序列互不干扰）；pages 场景失败数 0（+5：橙线右轴 tok/s + `#fb923c` 描线 + 逐卡序列不受影响 + 图例/meta、缺桶断线、全 0 照画、开关关闭不画不留白、功耗卡同款）。**做了 3 组变异自测**：把 0 当缺口丢掉 → 「全 0」场景变红；去掉时间缺口断线 → 「缺桶」场景变红；不调 `drawGpuTokOverlay` → 两个叠加场景变红，确认断言不是空转。
+- **真实浏览器验证**（Chrome 157 headless + CDP，本机无 NVIDIA 卡 → 用页面级 fetch 桩喂真实形态合成载荷）：两张卡上橙线与右轴 tok/s（0/101/203/304/406）同屏、见「18~48 段有请求 → 温度/功耗抬升、吞吐随之起伏、结束后归 0」；取消勾选后橙线与右轴**双双消失**且温度/功耗主曲线逐像素不变、meta 同步去掉橙线说明；再勾回来立即恢复（开关存 localStorage，轮询不会冲掉）。
+- **部署（已上线 .127）**：`server.js`（需重启 dsh-console）+ `index.html`（每请求读盘即生效）。按 09-19 部署纪律走 `scp /tmp` → 远端 `node --check` → 备份 `server.js.bak-tokcurve-1116` / `index.html.bak-tokcurve-1116` → 替换 → `systemctl --user restart dsh-console`。
+- **部署前抓到「本地/线上分叉」**：先 `scp` 线上两件回来 diff，发现线上比本地多 `[model-detail-1110]`（`model-detail.js` + `engineHeaders`）、DSV4.1 配置标签、`dashMeta`/`activeRequestsList` 等改动——直接覆盖会把别人已上线的功能打掉（与 09-23 那次分叉同型）。故改为**以线上为基线打补丁**（`git diff` 生成的 hunk 用 `patch` 应用到线上副本，18 个 hunk 中 17 个直接成功，仅 `PAGE_VERSION` 因线上行尾是 `r59-dashprefs` 手工补），再对「线上+补丁」跑全套回归（unit 87/0、pages 0 失败）后才上传。部署后把线上两件回写进仓库并把 `model-detail.js` 一并入库（仓库与线上一致，避免下次重复踩分叉）。
+- 上线验证：`PAGE_VERSION=20261116-r60`；`/v1/internal/gpu-temp?win=300` 与 `gpu-power` 均带 `tokg`（`src=pd-series.gen`、`sample_s=1`，实测峰值 590 tok/s，末 6 桶 203→262→268→590→261→311）；控制台重启后 **引擎 pid 3868301 未变**（`KillMode=process` 生效，`VLLM::Worker` 5 个进程仍在）；真实浏览器打开 `192.168.1.127:8889` → 硬件监视页四张卡（GPU0–3）温度/功耗曲线上均出现橙线与右轴 tok/s，勾选框默认已勾，取消勾选即刻消失。
+- 回滚：纯新增前端叠加层 + `tokg` 载荷字段 + ticker 新鲜度判据；不需要清配置文件或落盘数据。
+
 ## 2026-11-13 [dash-prefs-1113] 仪表盘新增「显示设置」配置项（哪些信息可显示 / 隐藏，页面 r59）
 - 需求：仪表盘上再增加一个配置项，配置哪些信息可以显示、哪些隐藏。落在页头「⚙ 显示设置」，弹窗按 **4 组共 22 项**勾选：页头与操作（总功耗 / 数据截至）、KPI 卡（GPU 显存 / GPU 利用率·CPU / 显卡功耗·温度 / 内存，逐张可控）、主要区块（Token 吞吐 / 能耗·电费 / PD 走势图 / 费用统计 / 性能指标格 / GPU 排队·处理 / 并发请求+最近完成请求 / 系统详情）、指标格内单项（TTFT / TPOT / pp TPS / tg TPS / MTP 命中率 / KV Cache / 二级缓存·CPU / 已缓存 token）。
 - **口径与 10-16 的 tab-prefs 一致，不另起一套机制**：单一注册表 `DASH_BLOCKS` + `DASH_METRIC_ITEMS` 是全量真值——配置项、id、分组、默认值只写这一处，弹窗渲染、应用、角标统计全部由它派生（增删区块只改注册表，不留散落 if 分支）。存 `localStorage.dashHiddenBlocks`（存「被隐藏的 key」），**仅本浏览器生效、零后端改动、零重启**，`index.html` 每请求读盘即生效。

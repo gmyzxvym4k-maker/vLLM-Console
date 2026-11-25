@@ -10,6 +10,9 @@ const path = require('path');
 const { URL } = require('url');
 const { spawn } = require('child_process');
 const zlib = require('zlib');
+// [model-detail-1110] 仪表盘「模型信息」详细数据源（容器路径映射 / API Key 自动发现 /
+// config.json 结构字段）。只读、带缓存，绝不下发 API Key 到浏览器。
+const modelDetailModule = require('./model-detail.js');
 // [0320-utf8] 流式/非流式 tee 解析必须跨 TCP 包保留未完成的多字节字符，
 // 否则中文 UTF-8 被切断会变成 U+FFFD（0.32 的 SSE 分块更细，命中率显著上升）。
 const { StringDecoder } = require('string_decoder');
@@ -95,6 +98,26 @@ function mappedHostPort(pid, port) {
   return hp || port;
 }
 
+// [cmd-eqform-1124] 引擎参数归一化（等号形式 `--flag=value` → 空格形式 `--flag value`）
+// 2026-11-24 实锤：TEP4 启动脚本（ops/tep4/run-tep4.sh）全用等号形式，控制台历史上只
+// 认空格形式 → pgrep 到进程但 --port 解析不到 → listVllmInstances() 返回 [] →
+// model-manager「无运行中实例」、「最近完成请求」全部落进 GPU ? 组（有数据但归不到卡）。
+// 归一化只作用于 token 起首的 `--flag=`，JSON 值（如 --speculative-config={"a":1}）
+// 内部的等号/引号不受影响；再 split 回 argv 时就是控制台熟悉的两 token 形式。
+function cmdNorm(cmd) {
+  return String(cmd == null ? '' : cmd)
+    .replace(/(^|\s)--([A-Za-z0-9][A-Za-z0-9-]*)=/g, '$1--$2 ');
+}
+// 同上，用于「本来就要 argv 数组」的解析点（parseServerParams 等）
+function cmdArgv(file) {
+  const out = [];
+  for (const tok of fs.readFileSync(file, 'utf8').split('\0').filter(Boolean)) {
+    const m = tok.match(/^(--[A-Za-z0-9][A-Za-z0-9-]*)=([\s\S]*)$/);
+    if (m) { out.push(m[1], m[2]); } else { out.push(tok); }
+  }
+  return out;
+}
+
 function resolveBackendPort() {
   const envPort = parseInt(process.env.VLLM_PORT);
   if (envPort) return envPort;
@@ -113,7 +136,7 @@ function resolveBackendPort() {
   for (const name of entries) {
     if (!/^\d+$/.test(name)) continue;
     let cmd;
-    try { cmd = fs.readFileSync(`/proc/${name}/cmdline`, 'utf8').split('\0').join(' '); } catch (e) { continue; }
+    try { cmd = cmdNorm(fs.readFileSync(`/proc/${name}/cmdline`, 'utf8').split('\0').join(' ')); } catch (e) { continue; }
     if (!cmd) continue;
     if (/(^|\s)(ssh|bash|sh|expect)(\s|$)/.test(cmd)) continue;
     if (/\b(pgrep|grep|ps)\b/.test(cmd)) continue;
@@ -162,7 +185,7 @@ function listVllmInstances(force) {
     for (const pid of pids.split('\n').filter(Boolean)) {
       try {
         // 直接读 /proc（不经过 sh 子进程，避免 stderr 噪音）
-        const cmd = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0').join(' ');
+        const cmd = cmdNorm(fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0').join(' '));
         // 排除误匹配的探测进程（与 resolveBackendPort 同规则：pgrep -f 是子串匹配，
         // ssh/bash -c 里含 'vllm serve' 字样的探测命令也会命中）
         if (/(^|\s)(ssh|bash|sh|expect)(\s|$)/.test(cmd)) continue;
@@ -361,7 +384,7 @@ function mlWorkers() {
       const pid = parseInt(tok.trim(), 10);
       if (!pid) continue;
       try {
-        const cmd = fs.readFileSync('/proc/' + pid + '/cmdline', 'utf8').split('\0').join(' ');
+        const cmd = cmdNorm(fs.readFileSync('/proc/' + pid + '/cmdline', 'utf8').split('\0').join(' '));
         const m = cmd.match(/VLLM::Worker_(?:TP(\d+)_)?PP(\d+)/);
         if (!m) continue;
         out.push({ pid: pid, pp_rank: parseInt(m[2], 10), tp_rank: m[1] ? parseInt(m[1], 10) : 0 });
@@ -407,7 +430,7 @@ async function modelLayersInfo() {
   const allInst = listVllmInstances();
   for (const inst of allInst) {
     try {
-      const cmdline = fs.readFileSync('/proc/' + inst.pid + '/cmdline', 'utf8').split('\0').filter(Boolean);
+      const cmdline = cmdArgv('/proc/' + inst.pid + '/cmdline');
       const cmd = cmdline.join(' ');
       const pp = parseInt((cmd.match(/--pipeline-parallel-size[=\s]+(\d+)/) || [])[1], 10) || 1;
       const tp = parseInt((cmd.match(/--tensor-parallel-size[=\s]+(\d+)/) || [])[1], 10) || 1;
@@ -582,6 +605,56 @@ function traceTsPlausible(t) {
   return t >= 1e9 && t <= Date.now() / 1000 + 300;
 }
 
+// ---- 近 1h 逐请求缓存命中率（request-traces.jsonl 每请求真值，取中位数）----
+// [prefill-total-row 1117] 给并发预填充的每行「总量」当命中扣减的近似系数用：
+// 总量 = 本请求 prompt × (1 − 该系数)。三选一的理由（都实测过 .127）：
+//   ① 引擎累计命中率（prompt_tokens_by_source 的 local_cache_hit/(hit+compute)）：
+//      混着历史各时期流量形态，与近期形态对不上，且它是个"总量平均"，不是单请求预期；
+//   ② 近 1h 的 token 加权命中率：同样被少数大 miss 拉偏——实测近 1h 加权 97.5%，
+//      而典型请求（prompt 200k+）真值 99.8%：拿 97.5% 摊 24 万 token 会凭空多出
+//      近 6000 token 的假待算量 → 进度条爬一格就进 decode（"进度条不正常"）；
+//   ③ 近 1h 的**逐请求命中率中位数**（本实现）：代表"一条典型请求"的走向，
+//      典型请求 240k prompt 命中 99.8% → 待算 ≈ 480，与引擎实算量同量级。
+// 单个请求仍可能整段 miss（新 prompt 真值 0 命中）：此时估算偏小，由
+// growPrefillTotalWhilePrefilling() 用实测已算量把分母顶上去自校正——宁可低估
+// （能自愈），绝不把"平均 miss"当每一条都得算。
+// 读法与「0 命中占比」徽标同一手法：只 tail 1MB、20s 结果缓存、脏时钟剔除；
+// 无文件/记录不足 → undefined（调用方回落引擎累计口径，不编造）。
+function recentPerReqCacheRatio() {
+  const c = (global.__recentHitRatioCache || (global.__recentHitRatioCache = { at: 0, data: undefined }));
+  const now = Date.now();
+  if (c.at && now - c.at < 20000) return c.data;
+  let ratio;
+  try {
+    const p = path.join(__dirname, 'request-traces.jsonl');
+    const fd = fs.openSync(p, 'r');
+    try {
+      const sz = fs.fstatSync(fd).size;
+      const LEN = Math.min(1024 * 1024, sz);
+      const buf = Buffer.alloc(LEN);
+      fs.readSync(fd, buf, 0, LEN, sz - LEN);
+      const cutoff = now / 1000 - 3600;
+      const ratios = [];
+      for (const l of buf.toString('utf8').split('\n')) {
+        if (!l.trim()) continue;
+        let rec; try { rec = JSON.parse(l); } catch (e2) { continue; }
+        if (!rec || typeof rec.t !== 'number' || rec.t < cutoff) continue;
+        if (!traceTsPlausible(rec.t)) continue; // 脏时钟记录不计入
+        const pp = parseInt(rec.prompt_tokens) || 0;
+        if (pp <= 0) continue;
+        ratios.push(Math.min(1, Math.max(0, (parseInt(rec.cached_tokens) || 0) / pp)));
+      }
+      if (ratios.length >= 3) {
+        ratios.sort((a, b) => a - b);
+        const mid = ratios.length >> 1;
+        ratio = (ratios.length % 2) ? ratios[mid] : (ratios[mid - 1] + ratios[mid]) / 2;
+      }
+    } finally { fs.closeSync(fd); }
+  } catch (e) { /* 文件不存在/读失败 → undefined */ }
+  c.at = now; c.data = ratio;
+  return ratio;
+}
+
 // ---- pid → 实例解析（09-14：支持 EngineCore / Worker 子进程）----
 // vLLM 的 stat logger 插件在 **EngineCore 子进程**里调用 os.getpid()，写进
 // request-traces.jsonl 的 pid 是 EngineCore 的 pid；而 listVllmInstances() 扫到的是
@@ -745,7 +818,7 @@ function listSglangInstances() {
     } catch (e) { pids = ''; }
     for (const pid of pids.split('\n').filter(Boolean)) {
       try {
-        const cmd = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0').join(' ');
+        const cmd = cmdNorm(fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0').join(' '));
         if (/(^|\s)(ssh|bash|sh|expect)(\s|$)/.test(cmd)) continue;
         if (/\b(pgrep|grep|ps)\b/.test(cmd)) continue;
         const pm = cmd.match(/--port\s+(\d+)/);
@@ -1210,7 +1283,7 @@ function scriptModelInstance(sm) {
     const out = execSync('pgrep -f "[v]llm.entrypoints|[v]llm serve|[s]glang.launch_server"   2>/dev/null || true', { encoding: 'utf8', timeout: 3000 }).trim();
     for (const pid of out.split('\n').filter(Boolean)) {
       try {
-        const cmd = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0').join(' ');
+        const cmd = cmdNorm(fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0').join(' '));
         if (/(^|\s)(ssh|bash|sh|expect)(\s|$)/.test(cmd)) continue;
         // [script-entry-route-1006] 认领按「启动入口脚本」而非模型路径：同注册键条目挂着
         // 多个 dirNames/altModelPaths 时互不串味——只有被该条目自己的 wrapper（script/
@@ -1918,7 +1991,7 @@ function syncPdModelPortsFromProcs() {
     const consumers = {}; // servedName -> decode port
     for (const pid of out.split('\n').filter(Boolean)) {
       let cmd;
-      try { cmd = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0').join(' '); } catch (e) { continue; }
+      try { cmd = cmdNorm(fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0').join(' ')); } catch (e) { continue; }
       if (/(^|\s)(ssh|bash|sh|expect)(\s|$)/.test(cmd)) continue;
       if (/\b(pgrep|grep|ps)\b/.test(cmd)) continue;
       const portM = cmd.match(/--port\s+(\d+)/);
@@ -1953,7 +2026,7 @@ function syncSglangModelPortsFromProcs() {
     for (const inst of listSglangInstances()) {
       let name = '';
       try {
-        const cmd = fs.readFileSync(`/proc/${inst.pid}/cmdline`, 'utf8').split('\0').join(' ');
+        const cmd = cmdNorm(fs.readFileSync(`/proc/${inst.pid}/cmdline`, 'utf8').split('\0').join(' '));
         const nameM = cmd.match(/--served-model-name\s+(\S+)/);
         const pathM = cmd.match(/--model-path\s+(\S+)/);
         // SGLang 未指定 --served-model-name 时默认对外名 = 模型路径
@@ -1985,7 +2058,7 @@ function syncVllmModelPortsFromProcs() {
     const sgNames = new Set();
     for (const inst of listSglangInstances()) {
       try {
-        const cmd = fs.readFileSync(`/proc/${inst.pid}/cmdline`, 'utf8').split('\0').join(' ');
+        const cmd = cmdNorm(fs.readFileSync(`/proc/${inst.pid}/cmdline`, 'utf8').split('\0').join(' '));
         const nameM = cmd.match(/--served-model-name\s+(\S+)/);
         const pathM = cmd.match(/--model-path\s+(\S+)/);
         const n = nameM ? nameM[1] : (pathM ? pathM[1] : '');
@@ -2038,7 +2111,7 @@ if (!global.__GPU_INSTANCES) global.__GPU_INSTANCES = new Map();
 function detectRuntimeForPid(pid) {
   if (!pid) return null;
   try {
-    const cmd = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0').join(' ');
+    const cmd = cmdNorm(fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0').join(' '));
     if (cmd.includes('sglang.launch_server') || cmd.includes('python -m sglang')) return 'sglang';
     if (cmd.includes('vllm serve') || cmd.includes('vllm.entrypoints') || cmd.includes('python -m vllm')) return 'vllm';
   } catch (e) {}
@@ -2116,7 +2189,7 @@ function kvOffloadCapacityBytes(pid) {
     if (!global.__kvOffCap) global.__kvOffCap = new Map();
     const e = global.__kvOffCap.get(pid);
     if (e && now - e.t < 60000) return e.b;
-    const cmd = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').replace(/\0/g, ' ');
+    const cmd = cmdNorm(fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').replace(/\0/g, ' '));
     const mm = cmd.match(/cpu_bytes_to_use["'\s:\\]+(\d+)/);
     let b = mm ? parseInt(mm[1], 10) : 0;
     // [kvoff-simple 0927] 官方 SimpleCPUOffloadConnector：容量走 --kv-offloading-size <GiB>
@@ -2492,7 +2565,12 @@ function samplePortMetrics(port) {
         // 常规模式：单端口同时贡献 prefill(uncached) 与 gen；PD 模式：prefill 端口贡献
         // uncached（request_prefill_kv_computed_tokens 口径，缓存命中不计）、decode 端口
         // 贡献 gen，按秒桶累加后天然对齐成「预填充 → 输出」一条走势。保留 2h。
-        if (tk.lastSecond) {
+        // [gpu-tokcurve-1116] 同一秒内的重复/陈旧帧不计数：ticker 每秒一轮，但采样抖动会让
+        // 同一秒里跑两轮（keep-alive 快响应 + 定时器抖动），第二轮因 `now - tk.lastTime < 500`
+        // 不换 lastSecond，却仍把**上一帧**的 tokens 再累加一遍 → 该秒桶双计（吞吐虚高一倍）；
+        // 回调拖慢时 lastSecond.at 更旧，是同一个坑。按新鲜度 ≤3s 才计入即可：陈旧帧跳过 =
+        // 这一秒不建桶 → 前端按时间缺口断线留白（留白 = 没采到，不是 0）。
+        if (tk.lastSecond && (now - (tk.lastSecond.at || 0)) <= 3000) {
           if (!global.__pdSeries) global.__pdSeries = { points: [] };
           const S = global.__pdSeries;
           const bucket = Math.floor(now / 1000);
@@ -3089,46 +3167,186 @@ function clientIp(req) {
   } catch (e) { return '—'; }
 }
 
-// 粗略估算请求的 prompt token 数（用于 SGLang 预填充进度条总量；vLLM 有引擎侧估算不用它）。
-// 中文 tokenizer 约 1 字≈1 token，英文约 4 字符≈1 token；中英混合取 1 字符≈0.9 token 的
-// 粗略值即可（前端标"(估)"，仅作进度参考）。
+// 粗略估算请求的 prompt token 数 —— 预填充进度条「总量」的本请求口径
+// （见 resolvePrefillTotalUncached）。11-17 [prefill-total-row] 重构：
+//  ① 覆盖面：旧实现只认 messages，于是 /v1/completions（prompt 字符串）、
+//     /v1/responses（input）、tools 定义一律估出 0 → 该请求「总量 = 0」→ 前端
+//     连进度条带「tok 待算」都不显示（并发卡里表现为「预填充中的行没有总数」）。
+//     现把 messages / prompt / input / system / tools 五类字段都吃进来。
+//  ② 系数：旧实现一律 0.9 token/字符，英文与代码 prompt 被高估 ≈3.6×
+//     （英文≈4 字符/token）。改用与 estimatePieceTokens 同源的 CJK 0.7 / 其余 0.25。
+// 精确值由 refreshPromptTokens 异步覆盖（引擎 count_tokens / tokenize 真值）。
 function estimatePromptTokens(b) {
-  if (!b || !Array.isArray(b.messages)) return 0;
-  let chars = 0;
-  for (const m of b.messages) {
-    const c = m && m.content;
-    if (typeof c === 'string') chars += c.length;
-    else if (Array.isArray(c)) for (const part of c) if (part && typeof part.text === 'string') chars += part.text.length;
+  if (!b) return 0;
+  let cjk = 0, other = 0;
+  const add = (s) => {
+    if (typeof s !== 'string' || !s.length) return;
+    for (let i = 0; i < s.length; i++) {
+      const c = s.charCodeAt(i);
+      if ((c >= 0x3040 && c <= 0x9fff) || (c >= 0xac00 && c <= 0xd7af) ||
+          (c >= 0xf900 && c <= 0xfaff) || (c >= 0xff00 && c <= 0xffef)) cjk++;
+      else other++;
+    }
+  };
+  const addJson = (v) => { try { add(JSON.stringify(v)); } catch (e) {} };
+  if (Array.isArray(b.messages)) {
+    for (const m of b.messages) {
+      const c = m && m.content;
+      if (typeof c === 'string') add(c);
+      else if (Array.isArray(c)) for (const part of c) if (part && typeof part.text === 'string') add(part.text);
+      if (m && Array.isArray(m.tool_calls)) for (const tc of m.tool_calls) addJson((tc && tc.function) || tc || '');
+    }
   }
-  return Math.max(1, Math.round(chars * 0.9));
+  if (typeof b.prompt === 'string') add(b.prompt);
+  else if (Array.isArray(b.prompt)) for (const p of b.prompt) {
+    if (typeof p === 'string') add(p);
+    else if (p && typeof p.text === 'string') add(p.text);
+  }
+  if (typeof b.input === 'string') add(b.input);
+  else if (Array.isArray(b.input)) for (const it of b.input) {
+    if (typeof it === 'string') add(it);
+    else if (it && typeof it === 'object') {
+      if (typeof it.text === 'string') add(it.text);
+      else if (typeof it.content === 'string') add(it.content);
+      else if (Array.isArray(it.content)) for (const p of it.content) if (p && typeof p.text === 'string') add(p.text);
+    }
+  }
+  if (typeof b.system === 'string') add(b.system);
+  if (b.tools && typeof b.tools === 'object') addJson(b.tools);
+  if (cjk + other === 0) return 0;
+  return Math.max(1, Math.round(cjk * 0.7 + other * 0.25));
 }
 
-// 异步用 sglang 的 /v1/messages/count_tokens 精确计算请求的 prompt token，
-// 更新 live.promptTokens（预填充进度条总量用精确值而非字符估算）。
-// 不阻塞转发：请求先照常发出，token 数异步回来覆盖估算值；失败/超时保持估算兜底。
+// 非 messages 接口（completions / responses）的 prompt 文本，供引擎 /tokenize 精确计数。
+function promptTextString(b) {
+  if (!b) return null;
+  const out = [];
+  const push = (v) => { if (typeof v === 'string' && v.length) out.push(v); };
+  if (typeof b.prompt === 'string') push(b.prompt);
+  else if (Array.isArray(b.prompt)) for (const p of b.prompt) {
+    if (typeof p === 'string') push(p);
+    else if (p && typeof p.text === 'string') push(p.text);
+  }
+  if (typeof b.input === 'string') push(b.input);
+  else if (Array.isArray(b.input)) for (const it of b.input) {
+    if (typeof it === 'string') push(it);
+    else if (it && typeof it.text === 'string') push(it.text);
+    else if (it && typeof it.content === 'string') push(it.content);
+    else if (it && Array.isArray(it.content)) for (const p of it.content) if (p && typeof p.text === 'string') push(p.text);
+  }
+  return out.length ? out.join('\n') : null;
+}
+
+// 异步取请求的 prompt token 真值，覆盖 estimatePromptTokens 的估算
+// （预填充进度条「总量」要用本请求自己的精确 token 数）。
+// 11-17 [prefill-total-row]：旧实现只打 SGLang 的 Anthropic 兼容口
+// /v1/messages/count_tokens —— vLLM 上该路径不存在（404），于是 vLLM 流量永远停在
+// 字符估算上（英文 prompt 高估数倍 → 总量错 → 进度条失准）。现按序尝试、首个成功即止：
+//   ① /v1/messages/count_tokens（SGLang 专有口）
+//   ② /tokenize（vLLM 官方口，{"count": n}；支持 messages 或 prompt）
+// 串行尝试而非并发双打：多打一次引擎就是多 tokenize 一遍 prompt，白烧 CPU。
+// 不阻塞转发：请求先照常发出，真值异步回来覆盖估算；全失败保持估算兜底。
 function refreshPromptTokens(live, body, host, port) {
   try {
-    if (!live || !body || !Array.isArray(body.messages) || !host) return;
-    const payload = JSON.stringify({ model: body.model, messages: body.messages });
-    const req = http.request({
-      host, port: port || 8001, path: '/v1/messages/count_tokens', method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) },
-      timeout: 5000,
-    }, (res) => {
-      let data = '';
-      res.on('data', c => data += c);
-      res.on('end', () => {
-        try {
-          const j = JSON.parse(data);
-          const n = Math.round(j.input_tokens || 0);
-          if (n > 0) { live.promptTokens = n; live.promptTokensExact = true; }
-        } catch (e) { /* 保持估算兜底 */ }
-      });
-    });
-    req.on('error', () => { /* 保持估算兜底 */ });
-    req.on('timeout', () => { try { req.destroy(); } catch (e) {} });
-    req.end(payload);
+    if (!live || !body || !host) return;
+    // [prefill-total-row 1117] 大 prompt 不走引擎真值口：实测 /tokenize 延迟随长度线性
+    // （10k 字符 ≈ 30ms、65k ≈ 140ms、222k ≈ 430ms），线上 prompt 常年 15–30 万 token，
+    // 每请求多一次 ~0.5–1.3s 的 tokenize 会占住引擎 API server 的事件循环（串行 CPU），
+    // 并发 6 条就是数秒的额外排队——拿进度条精度换吞吐不值得。故只对估算 ≤ 16k token
+    // （延迟 <100ms）的请求取真值；大 prompt 用字符估算（前端标 ≈），真值靠回包 usage 补。
+    if (live.promptTokens > 16384) return;
+    const tries = [];
+    if (Array.isArray(body.messages) && body.messages.length) {
+      tries.push({ path: '/v1/messages/count_tokens', payload: { model: body.model, messages: body.messages } });
+      tries.push({ path: '/tokenize', payload: { model: body.model, messages: body.messages } });
+    }
+    const ptext = promptTextString(body);
+    if (ptext) tries.push({ path: '/tokenize', payload: { model: body.model, prompt: ptext } });
+    if (!tries.length) return;
+    let auth = {};
+    try { auth = modelDetailModule.engineHeaders(port || 8001) || {}; } catch (e) {}
+    const attempt = (idx) => {
+      if (idx >= tries.length) return; // 全部失败 → 保持估算兜底
+      const t = tries[idx];
+      const payload = JSON.stringify(t.payload);
+      let req = null;
+      let settled = false;
+      const next = () => {
+        if (settled) return;
+        settled = true;
+        try { if (req) req.destroy(); } catch (e) {}
+        attempt(idx + 1);
+      };
+      try {
+        req = http.request({
+          host, port: port || 8001, path: t.path, method: 'POST',
+          headers: Object.assign({ 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) }, auth),
+          timeout: 5000,
+        }, (res) => {
+          let data = '';
+          res.on('data', c => data += c);
+          res.on('end', () => {
+            if (settled) return;
+            let n = 0;
+            try {
+              const j = JSON.parse(data);
+              n = Math.round(j.input_tokens || j.count || j.num_tokens || j.tokens || 0);
+            } catch (e) {}
+            if (res.statusCode >= 200 && res.statusCode < 300 && n > 0) {
+              settled = true;
+              live.promptTokens = n;
+              live.promptTokensExact = true;
+              return;
+            }
+            next(); // 404/400/空体 → 换下一个口
+          });
+        });
+        req.on('error', next);
+        req.on('timeout', next);
+        req.end(payload);
+      } catch (e) { next(); }
+    };
+    attempt(0);
   } catch (e) { /* ignore */ }
+}
+
+// ===== 每请求预填充「总量」（未缓存待算量）单一口径 =====
+// 11-17 [prefill-total-row] 并发预填充总量修复。现象：并发请求卡里每条
+// 「预填充中」行显示的总量都一样，且随上一批请求完成而变，进度条要么刚进来就
+// 100%（总量低估）要么分母乱跳。
+// 根因：总量取的是「上一批 prefill 的平均值」（vLLM 侧 rt.lastPrefillUncached /
+// avgUncachedTokens），而不是这一条请求自己的 prompt 长度 —— 并发时各请求 prompt
+// 长短相差几十倍，同一个平均总量对每一行都是错的。
+// 口径（vLLM / SGLang 两条路径共用同一入口）：
+//   ① 有本请求 prompt（代理 tee 捕获：精确或估算）→ 用它，绝不拿批次平均值冒充；
+//   ② 命中扣减：本请求命中真值（引擎每请求记录 / SGLang 日志 #cached-token）优先，
+//      无真值时按全局累计命中率近似（与聚合卡口径一致，前端标「估」）；
+//   ③ 无本请求 prompt（直连后端、不经 8889 的流量）→ 回落聚合平均值，并由调用方
+//      冻结首次观察值（分母不再随批次刷新跳动）；
+//   ④ 总量至少 1（有 prompt 时）：全命中也不给 0，避免前端 0/0 整条进度条消失。
+function resolvePrefillTotalUncached(opt) {
+  const o = opt || {};
+  const prompt = Math.max(0, Math.round(+o.promptTokens || 0));
+  if (prompt <= 0) return Math.max(0, Math.round(+o.aggFallback || 0));
+  let cached;
+  if (o.cachedTokens !== undefined && o.cachedTokens !== null && +o.cachedTokens >= 0) {
+    cached = Math.min(prompt, Math.round(+o.cachedTokens));
+  } else {
+    const ratio = Math.max(0, Math.min(1, +o.cachedRatio || 0));
+    cached = Math.min(prompt, Math.round(prompt * ratio));
+  }
+  return Math.max(1, prompt - cached);
+}
+
+// 预填充仍在进行却已 done ≥ total → 说明总量被低估（并发守恒分摊、命中率近似
+// 都会低估）。把分母抬到 done / 95%，进度条不会在预填充中途钉在 100% 干等；
+// 进入 decode 后由「冻结为最终值」逻辑接管（那时 done = total = 100%）。
+// 只在估算行（无引擎每请求真值）使用：真值行 done 顶到 total 就是真的算完了。
+function growPrefillTotalWhilePrefilling(total, done) {
+  const t = Math.max(0, Math.round(+total || 0));
+  const d = Math.max(0, Math.round(+done || 0));
+  if (d > 0 && d >= t) return Math.max(d, Math.ceil(d / 0.95));
+  return t;
 }
 
 // ====== App-layer chat history trimming（prefix-cache 优化） ======
@@ -3355,6 +3573,31 @@ function liveStreamsSnapshot() {
   return out;
 }
 
+// ===== 并发行 ↔ 代理 tee 流条目（每请求 prompt token 的唯一来源）=====
+// 11-17 [prefill-total-row]：vLLM 0.30 没有「每请求 prefill 真值」（每请求 prompt /
+// cached 都要补调度器 hook），并发行过去只能拿批次平均值当总量 —— 那是错的。
+// 代理层在转发时已经捕获了每请求 body，estimatePromptTokens / refreshPromptTokens
+// 给了该请求自己的 prompt token（估算或精确），按 crid 建索引就能各行取各行的数。
+function liveIndexByCrid() {
+  const m = new Map();
+  const ls = global.__liveStreams;
+  if (ls && ls.map) for (const [, e] of ls.map) if (e && e.clientReqId) m.set(e.clientReqId, e);
+  return m;
+}
+
+// 行 → 该行所属请求的 Live 条目。三条绑定路径（按可靠性排序）：
+//   ① boundLive：上轮 tee 绑定（decode 行测速的产物，同一请求）；
+//   ② crid：代理注入的 X-Client-Req-Id，行认领时带过来；
+//   ③ taskId → __taskCrid → crid（行认领只带任务号的情形）。
+// 直连后端的流量没有 tee 条目 → 返回 null，调用方回落聚合口径（不编造）。
+function liveEntryForRow(lv, byCrid) {
+  if (!lv) return null;
+  if (lv.boundLive) return lv.boundLive;
+  const crid = lv.crid || (global.__taskCrid ? global.__taskCrid.get(lv.taskId) : null);
+  if (crid && byCrid) { const e = byCrid.get(crid); if (e) return e; }
+  return null;
+}
+
 // Sweep stale entries (finished long ago / hung in-flight > 30 min)
 setInterval(() => {
   const now = Date.now();
@@ -3407,6 +3650,14 @@ function teeSseStream(proxyRes, res, live, taskId) {
         // REQ tracker 的 fill 行凭 taskId 反查 rid 直查引擎每请求序列。
         if (obj.id && live && live.clientReqId) { live.rid = obj.id; linkClientReqRid(live.clientReqId, obj.id); }
         if (obj.error) { finishLiveReq(live, 'error'); continue; }
+        // [prefill-total-row 1117] 回包 usage.prompt_tokens = 该请求 prompt 真值（引擎自己算的，
+        // 零额外成本）。usage 帧通常 choices=[]，必须放在 ch 判空之前。流式要客户端带
+        // stream_options.include_usage 才有这一帧；拿到就覆盖字符估算并标 exact，
+        // decode 行的「prompt N tok」即与 API 回包逐字对上。
+        if (obj.usage && obj.usage.prompt_tokens > 0) {
+          live.promptTokens = Math.round(obj.usage.prompt_tokens);
+          live.promptTokensExact = true;
+        }
         const ch = obj.choices && obj.choices[0];
         if (!ch) continue;
         const d = ch.delta || {};
@@ -3427,6 +3678,10 @@ function teeSseStream(proxyRes, res, live, taskId) {
       if (payload && payload !== '[DONE]') {
         try {
           const obj = JSON.parse(payload);
+          if (obj.usage && obj.usage.prompt_tokens > 0) {
+            live.promptTokens = Math.round(obj.usage.prompt_tokens);
+            live.promptTokensExact = true;
+          }
           const ch = obj.choices && obj.choices[0];
           if (ch) {
             const d = ch.delta || {};
@@ -3465,6 +3720,11 @@ function teeJsonStream(proxyRes, res, live, taskId) {
         if (taskId && obj.id) linkRidTaskId(obj.id, taskId);
         if (obj.id && live && live.port) linkRidPort(obj.id, live.port);
         if (obj.id && live && live.clientReqId) { live.rid = obj.id; linkClientReqRid(live.clientReqId, obj.id); }
+        // [prefill-total-row 1117] 非流式回包必带 usage → prompt 真值（覆盖字符估算）
+        if (obj.usage && obj.usage.prompt_tokens > 0) {
+          live.promptTokens = Math.round(obj.usage.prompt_tokens);
+          live.promptTokensExact = true;
+        }
         const ch = obj.choices && obj.choices[0];
         if (ch) {
           const piece = (ch.message && ch.message.content) || ch.text || '';
@@ -3767,7 +4027,9 @@ function handleMergedModels(res) {
   ports.forEach((p) => {
     // 探测端口必须带超时：若该端口被 vLLM EngineCore 的内部 socket 占用（非 HTTP），
     // http.get 会连上但永远等不到响应，导致整个请求挂起。
-    const req = http.get(`http://${config.vllmHost}:${p}/v1/models`, (proxyRes) => {
+    // [model-detail-1110] 容器化引擎（如 dsv41-flash）带 API_KEY 鉴权：不带 Authorization
+    // 时上游回 401 → data=[] → 仪表盘模型信息/下拉框全空。Key 只在服务端自动发现，不下发前端。
+    const req = http.get({ host: config.vllmHost, port: p, path: '/v1/models', headers: modelDetailModule.engineHeaders(p) }, (proxyRes) => {
       let data = '';
       proxyRes.on('data', (c) => { data += c; });
       // 上游在响应中途断开：不监听会让 unhandled 'error' 打崩整个进程
@@ -3827,7 +4089,7 @@ function findVllmPidByPort(port) {
     const pg = execSync('pgrep -f "[v]llm.entrypoints|[v]llm serve" 2>/dev/null || true', { encoding: 'utf8', timeout: 3000 }).trim();
     for (const pid of pg.split('\n').filter(Boolean)) {
       try {
-        const cmd = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0').join(' ');
+        const cmd = cmdNorm(fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0').join(' '));
         if (cmd.includes(`--port ${port}`)) return parseInt(pid);
         // 09-19：docker 容器进程按「映射后宿主端口」匹配（容器内 --port 8000 → 宿主 18420）
         const pm2 = cmd.match(/--port\s+(\d+)/);
@@ -3873,7 +4135,9 @@ function getVllmInstances(ports, callback) {
   };
   ports.forEach((p) => {
     // 同 handleMergedModels：探测必须带超时，防止 EngineCore 内部 socket 占端口时永久挂起
-    const req = http.get(`http://${config.vllmHost}:${p}/v1/models`, (proxyRes) => {
+    // [model-detail-1110] 容器化引擎（如 dsv41-flash）带 API_KEY 鉴权：不带 Authorization
+    // 时上游回 401 → data=[] → 仪表盘模型信息/下拉框全空。Key 只在服务端自动发现，不下发前端。
+    const req = http.get({ host: config.vllmHost, port: p, path: '/v1/models', headers: modelDetailModule.engineHeaders(p) }, (proxyRes) => {
       let data = '';
       proxyRes.on('data', (c) => { data += c; });
       proxyRes.on('error', () => done());
@@ -4388,12 +4652,24 @@ function buildSglangActiveRequests(sg, liveStreams, genSpeed1s, prefillSpeed3s, 
     // 口径，Prefill batch 行第一 chunk 即给出）；未匹配回退全局累计命中率估算（保守上限）。
     // 旧实现一律用全局命中率摊算：新请求（真值 0 命中）会被错减估算值（实测 14.8%×4414=662），
     // 总量虚低、进度虚高——与 vLLM 路径（prompt_total − cached 实测）口径不一致。
-    const prompt = e.promptTokens || 0;
+    const prompt = (e.promptTokens > 0) ? Math.round(e.promptTokens) : 0;
     const cachedExact = (typeof getCached === 'function') ? getCached(e) : undefined;
     const hitRate = parseFloat(sg.cache_hit_rate) || 0;
-    const cachedEst = prompt > 0 && hitRate > 0 ? Math.min(prompt, Math.round(prompt * hitRate / 100)) : 0;
-    const cached = (cachedExact !== undefined && cachedExact >= 0) ? Math.min(cachedExact, prompt) : cachedEst;
-    const totalNow = Math.max(0, prompt - cached);
+    // 命中近似系数：近 1h 逐请求真值优先（与 vLLM 路径同源 recentPerReqCacheRatio），
+    // 无记录回落引擎累计命中率 cache_hit_rate（百分数）
+    let hitRatioEst;
+    try { hitRatioEst = recentPerReqCacheRatio(); } catch (e2) { hitRatioEst = undefined; }
+    if (hitRatioEst === undefined) hitRatioEst = Math.min(1, Math.max(0, hitRate / 100));
+    // 总量 = 本请求 prompt − 命中（resolvePrefillTotalUncached，与 vLLM 路径同口径）。
+    // 命中优先本请求日志真值（Prefill batch 行 #cached-token），无真值按引擎累计
+    // 命中率近似（前端标「估」）。旧实现把 cachedEst 单独算在这里，总量可能为 0
+    //（prompt 估不出时）→ 前端整条进度条消失。
+    const totalNow = resolvePrefillTotalUncached({
+      promptTokens: prompt,
+      cachedTokens: (cachedExact !== undefined && cachedExact >= 0) ? cachedExact : undefined,
+      cachedRatio: hitRatioEst,
+      aggFallback: 0,
+    });
     let ppTotal, ppDone, ppS = 0;
     if (isDecode) {
       // prefill 已完成：冻结（避免命中率波动抖动已展示的数；total 用首次观察值）
@@ -4410,7 +4686,16 @@ function buildSglangActiveRequests(sg, liveStreams, genSpeed1s, prefillSpeed3s, 
       }
       ppS = e._ppS;
     } else {
-      ppTotal = totalNow;
+      // 预填充计时锚：首次观察到该请求处于 prefill 的时刻（不含排队历时）。
+      // 旧实现用 elapsed（自 startedAt 起算，含排队）→ 分摊速率 × 排队时长
+      // 直接把已算量顶到总量，进度条一开就 100%（并发场景尤甚）。
+      if (e._ppStartAt === undefined) e._ppStartAt = now - Math.min(Math.max(0, elapsed * 1000), 3000);
+      const ppElapsed = Math.max(0, (now - e._ppStartAt) / 1000);
+      // 分母单调：总量只增不减（命中率波动不再让分母抖动）；已算量为 0 时允许用
+      // 更精确的 prompt 修正一次（字符估算 → count_tokens 真值通常变小）。
+      const prevTotal = e._ppTotal;
+      e._ppTotal = (prevTotal === undefined || totalNow > prevTotal || (e._ppDone || 0) === 0) ? totalNow : prevTotal;
+      ppTotal = e._ppTotal;
       let d = 0;
       if (ppTotalNow !== undefined && numPrefill > 0) {
         // 并发数变化时重设引擎基线（增量只有在单请求状态下才可全部归属该请求）
@@ -4422,14 +4707,17 @@ function buildSglangActiveRequests(sg, liveStreams, genSpeed1s, prefillSpeed3s, 
           // 单请求 prefill：全局增量 = 该请求真实预填充（引擎计数，最准）
           d = Math.max(0, ppTotalNow - (e._ppBase || 0));
         } else {
-          // 并发 prefill：vLLM 守恒分摊（引擎 3s 预填充吞吐/并发数 × 已耗时）
+          // 并发 prefill：vLLM 守恒分摊（引擎 3s 预填充吞吐/并发数 × 本请求预填充时长）
           const perSec = (prefillSpeed3s !== undefined && prefillSpeed3s > 0) ? (prefillSpeed3s / numPrefill) : 0;
-          d = perSec * elapsed;
+          d = perSec * ppElapsed;
         }
       }
       // 单调不减（重设基线/估算抖动时进度条不回退）
       ppDone = Math.min(ppTotal, Math.max(e._ppDone || 0, d));
       e._ppDone = ppDone;
+      // 仍在预填充却已 done ≥ 总量 → 总量低估（并发分摊 / 命中率近似），抬分母，
+      // 进度条不在中途钉死 100% 干等（进 decode 后由冻结逻辑接管）。
+      ppTotal = e._ppTotal = growPrefillTotalWhilePrefilling(ppTotal, ppDone);
     }
     // 每请求预填充速度（vLLM 口径）：引擎 3s 实时预填充吞吐按 prefill 并发数分摊
     const ppTps = (prefillSpeed3s !== undefined && prefillSpeed3s > 0)
@@ -4454,14 +4742,20 @@ function buildSglangActiveRequests(sg, liveStreams, genSpeed1s, prefillSpeed3s, 
       // 预填充速度：引擎实时 prefill_effective_tokens_total{mode=input} 3s 差值，
       // 按 prefill 并发数分摊到单请求（prompt_tokens_total 批量计入不可用）
       prefill_tps: isDecode ? 0 : parseFloat(ppTps.toFixed(1)),
-      // 预填充进度（口径与 vLLM 一致）：
-      //  总量 = 精确 prompt token（count_tokens；未返回前字符估算）− 缓存命中
-      //         （引擎总命中率近似，vLLM 同源口径）；进入 decode 后冻结
-      //  已处理 = 单请求 prefill 期间引擎实时计数增量（最准）；并发 prefill 守恒
-      //         分摊；进入 decode 后 = 总量（冻结）
+      // 预填充进度（口径与 vLLM 一致，11-17 [prefill-total-row] 统一入口）：
+      //  总量 = 本请求 prompt token（count_tokens/tokenize 真值；未返回前字符估算）
+      //         − 本请求缓存命中（日志 #cached-token 真值；无真值按引擎总命中率近似）；
+      //         分母单调只增不减，进入 decode 后冻结
+      //  已处理 = 单请求 prefill 期间引擎实时计数增量（最准）；并发 prefill 按
+      //          引擎 3s 预填充吞吐 / 并发数 × 本请求预填充时长守恒分摊；
+      //          进入 decode 后 = 总量（冻结）；仍在 prefill 就顶到分母时抬分母
+      //          （growPrefillTotalWhilePrefilling），不在中途钉死 100%
       prefill_total_uncached: ppTotal,
-      prefill_done_uncached: ppDone,
+      prefill_done_uncached: Math.round(ppDone),
       prefill_exact: false,
+      prefill_total_src: 'row', // 总量口径：本请求 prompt（SGLang 侧 tee 覆盖全部生成流量）
+      prefill_prompt_tokens: prompt, // 本请求 prompt token（0=未估出，前端无进度条分母）
+      prefill_prompt_exact: !!e.promptTokensExact, // 引擎真值（count_tokens/tokenize/回包 usage）或字符估算
       prefill_s: ppS,
     });
   }
@@ -4817,7 +5111,7 @@ function pickLogFromProcs(procs) {
       try { file = ancestorFdLogFile(c.pid, 5); } catch (e2) { /* 继续换下一个进程 */ }
     }
     if (!file) continue;
-    const pm = String(c.cmd || '').match(/--port\s+(\d+)/);
+    const pm = cmdNorm(String(c.cmd || '')).match(/--port\s+(\d+)/);
     out.push({ file: file, tty: false, pid: c.pid, port: pm ? parseInt(pm[1], 10) : null });
   }
   return out;
@@ -4862,7 +5156,7 @@ function getVllmLogSource() {
   for (const c of procs.vllm) {
     const cid = dockerCidForPid(c.pid);
     if (cid) {
-      const pm = c.cmd.match(/--port\s+(\d+)/);
+      const pm = cmdNorm(c.cmd).match(/--port\s+(\d+)/);
       return { docker: cid, tty: false, pid: c.pid, port: pm ? parseInt(pm[1]) : null, file: 'docker:' + cid };
     }
   }
@@ -6332,6 +6626,19 @@ function computeConcurrencyDetails(m, genTokensTotal, lastGenTokensTotal, elapse
       estimatedDecodeSpeed = perRequestDecodeSpeed;
     }
 
+    // 本轮 crid → 代理 tee 流条目索引（每行取「该请求自己的」prompt token 用）
+    const liveByCrid = liveIndexByCrid();
+    // 本拍「命中扣减系数」（每行总量 = 本请求 prompt × (1 − 系数)）：
+    // 近 1h 逐请求真值（request-traces 的 cached_tokens/prompt_tokens）优先，
+    // 无记录才回落引擎累计命中率。累计口径混着历史流量形态，实测线上累计 97.4%、
+    // 近 1h 真值 99.7%——用累计值摊 28 万 token 的请求会凭空多出 ~6400 的假待算量。
+    let cachedRatioRow;
+    try { cachedRatioRow = recentPerReqCacheRatio(); } catch (e) { cachedRatioRow = undefined; }
+    if (cachedRatioRow === undefined) {
+      cachedRatioRow = grandTotal > 0 ? (cachedTotal / grandTotal) : 0;
+    }
+    cachedRatioRow = Math.min(1, Math.max(0, cachedRatioRow || 0));
+
     for (let i = 0; i < running; i++) {
       const isPrefill = phaseOf[i] === 'prefill';
       const reqId = i + 1;
@@ -6474,8 +6781,36 @@ function computeConcurrencyDetails(m, genTokensTotal, lastGenTokensTotal, elapse
       let prefillExact = false;
       let prefillS = 0;        // 预填充执行耗时（精确；完成时才有值）
       let prefillCached = 0;
-      let prefillTotalUncached = rt.lastPrefillUncached || Math.round(avgUncachedTokens);
+      let prefillTotalUncached;
+      // 11-17 [prefill-total-row]：本行总量 = 本行请求自己的 prompt − 命中
+      // （resolvePrefillTotalUncached）。旧实现取「上一批 prefill 的平均值」
+      // （rt.lastPrefillUncached / avgUncachedTokens）——并发时各请求 prompt 长短
+      // 相差几十倍，同一个平均总量对每一行都是错的：短请求一进来就 100%，
+      // 长请求永远走不到头（用户报「并发请求预填充的 token 总数没对、进度条不正常」）。
+      // 本行请求的 prompt 来自代理 tee 捕获的 body：boundLive / crid / taskId→crid。
+      const rowLive = liveEntryForRow(live, liveByCrid);
+      const rowPromptTokens = (rowLive && rowLive.promptTokens > 0) ? Math.round(rowLive.promptTokens) : 0;
+      const cachedRatioEst = cachedRatioRow;
+      if (rowPromptTokens > 0) {
+        prefillTotalUncached = resolvePrefillTotalUncached({ promptTokens: rowPromptTokens, cachedRatio: cachedRatioEst });
+      } else {
+        // 直连后端（不经 8889）的流量拿不到本请求 prompt（引擎 0.30 无每请求
+        // prefill 真值）→ 回落聚合平均值，并冻结首见值：分母不再随批次完成跳动。
+        if (live.ppTotalPinned === undefined) {
+          live.ppTotalPinned = resolvePrefillTotalUncached({ aggFallback: rt.lastPrefillUncached || Math.round(avgUncachedTokens) });
+        }
+        prefillTotalUncached = live.ppTotalPinned;
+      }
       let prefillDoneUncached = prefillTotalUncached;
+      // 预填充计时锚：本行首次被观察到处于 prefill 的时刻（不含排队时长）。
+      // 旧实现用 liveElapsed（自出生起算、含排队几十秒）→ 分摊速率 × 排队时长
+      // 直接把已算量顶到总量，进度条一开就 100%。
+      if (isPrefill && live.ppStartAt === undefined) {
+        live.ppStartAt = Date.now() - Math.min(Math.max(0, elapsedMs || 0), 3000);
+      }
+      const ppElapsed = (isPrefill && live.ppStartAt !== undefined)
+        ? Math.max(0, (Date.now() - live.ppStartAt) / 1000)
+        : 0;
       let rowPrefillTps = 0;
       if (ppRec) {
         prefillExact = true;
@@ -6545,11 +6880,18 @@ function computeConcurrencyDetails(m, genTokensTotal, lastGenTokensTotal, elapse
         // 兜底估算（无引擎实测也无实时聚合信号）：最近完成 prefill 的实测值
         const estSpeed = (live.prefillSpeed && live.prefillSpeed > 0) ? live.prefillSpeed : livePrefillSpeed;
         rowPrefillTps = parseFloat(estSpeed.toFixed(1));
-        prefillDoneUncached = Math.min(prefillTotalUncached, Math.max(0, Math.round(liveElapsed * estSpeed)));
+        // 已算量按「本行处于预填充的时长」累计（ppElapsed），不用 liveElapsed
+        prefillDoneUncached = Math.min(prefillTotalUncached, Math.max(0, Math.round(ppElapsed * estSpeed)));
       } else {
         // decode 行无引擎数据：填满总需（与旧逻辑一致），速度用最近完成实测值
         rowPrefillTps = parseFloat((livePrefillSpeed || 0).toFixed(1));
         prefillDoneUncached = prefillTotalUncached;
+      }
+      // 估算行（无引擎每请求真值）：预填充仍在进行却已 done ≥ total → 总量低估
+      // （并发守恒分摊、命中率近似都会低估），抬分母，进度条不在中途钉死 100% 干等。
+      // 真值行（prefillExact）不抬：done 顶到 total 就是真的算完了。
+      if (isPrefill && !prefillExact) {
+        prefillTotalUncached = growPrefillTotalWhilePrefilling(prefillTotalUncached, prefillDoneUncached);
       }
 
       activeRequests.push({
@@ -6587,6 +6929,13 @@ function computeConcurrencyDetails(m, genTokensTotal, lastGenTokensTotal, elapse
         prefill_done_uncached: prefillDoneUncached,
         prefill_cached: prefillCached,
         prefill_exact: prefillExact,
+        // 总量口径诊断（前端不消费，curl 排障用）：
+        //   row  = 用本请求自己的 prompt（代理 tee 捕获，精确/估算）算出来的；
+        //   agg  = 无本请求数据（直连流量），回落聚合平均值并冻结首见值；
+        //   eng  = 引擎每请求真值（ppRec.prompt_total）。
+        prefill_total_src: ppRec ? 'eng' : (rowPromptTokens > 0 ? 'row' : 'agg'),
+        prefill_prompt_tokens: rowPromptTokens,
+        prefill_prompt_exact: !!(rowLive && rowLive.promptTokensExact), // prompt 是引擎真值（tokenize/回包 usage）还是字符估算
         prefill_s: prefillS,
       });
     }
@@ -7368,7 +7717,7 @@ async function killPortResidents(port) {
     const pids = execSync(`pgrep -f "vllm serve" 2>/dev/null; pgrep -f "sglang.launch_server" 2>/dev/null || true`, { encoding: 'utf8', timeout: 5000 }).trim().split('\n').filter(Boolean);
     for (const pid of pids) {
       try {
-        const cmd = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0').join(' ');
+        const cmd = cmdNorm(fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0').join(' '));
         if (cmd.includes(`--port ${port}`)) toKill.push(parseInt(pid));
       } catch (e) {}
     }
@@ -8221,7 +8570,7 @@ async function stopVllm(callback, port) {
     const pids = execSync(`pgrep -f "vllm serve" 2>/dev/null; pgrep -f "sglang.launch_server" 2>/dev/null || true`, { encoding: 'utf8', timeout: 5000 }).trim().split('\n').filter(Boolean);
     for (const pid of pids) {
       try {
-        const cmd = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0').join(' ');
+        const cmd = cmdNorm(fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0').join(' '));
         if (cmd.includes(`--port ${port}`)) {
           apiPid = pid;
           runtime = cmd.includes('sglang') ? 'sglang' : 'vllm';
@@ -8998,6 +9347,8 @@ function gpuTempPayload(winS) {
     names: names,
     // 显存阈值独立于核心（09-29 定档：显存天然比核心高几度，套核心阈值空载就满屏橙）
     thresholds: { mem_warn: 85, mem_crit: 95, core_warn: 70, core_crit: 85 },
+    // [gpu-tokcurve-1116] 叠加橙线：生成吞吐（右轴 tok/s，与 PD 图同源同口径）
+    tokg: gpuTokPayloadPart(winS),
     live_age_s: (live && live.ts) ? Math.round((Date.now() - live.ts) / 1000) : null,
     // 曲线只从控制台进程启动开始积累（不落盘历史）——如实告知追溯深度，别让横轴左端被当成开机时刻
     depth_s: H.length ? Math.round(Date.now() / 1000) - H[0].t : 0,
@@ -9104,9 +9455,108 @@ function gpuPowerPayload(winS) {
     first_t: s.first_t, last_t: s.last_t, now_s: s.now_s,
     names: names,
     limits: limits,
+    // [gpu-tokcurve-1116] 叠加橙线：生成吞吐（右轴 tok/s，与 PD 图同源同口径）
+    tokg: gpuTokPayloadPart(winS),
     live_age_s: (live && live.ts) ? Math.round((Date.now() - live.ts) / 1000) : null,
     // 曲线只从控制台进程启动开始积累（不落盘历史）——如实告知追溯深度
     depth_s: H.length ? Math.round(Date.now() / 1000) - H[0].t : 0,
+  };
+}
+// ==== [pd-gpuw-1116] GPU 总功耗序列（仪表盘「预填充 → 输出 token 走势」卡第三条曲线数据源）====
+// 口径：把 __gpuPowerHistory 里**全部卡**同一秒的 power.draw 相加 = 该秒 GPU 总功耗
+// （只算 GPU，不含 CPU/整机——与能耗页"整机估算总功耗"是两本账，故曲线名就叫「GPU 总功耗」）。
+//  · 纯内存读，零新增 nvidia-smi；与硬件监视页「GPU 功耗曲线」卡的逐卡数据同源同拍，两处对得上。
+//  · 缺卡不补：某秒只有 n 张卡有值就只加这 n 张，并把 n 一并带回（个别秒缺卡时曲线会塌一小截——
+//    宁可显小也不拿旧值补，09-22 铁律；前端只在 n 与常态一致时视为完整值）。
+//  · 一秒一个可加值都没有就不落点 → 前端按时间缺口断线留白。
+function gpuTotalPowerSeries() {
+  const H = global.__gpuPowerHistory || [];
+  const out = [];
+  for (const p of H) {
+    const g = p && p.g ? p.g : {};
+    let sum = 0, n = 0;
+    for (const k of Object.keys(g)) {
+      const e = g[k];
+      if (e && typeof e.p === 'number' && Number.isFinite(e.p)) { sum += e.p; n++; }
+    }
+    if (n) out.push({ t: p.t, v: Math.round(sum * 10) / 10, n: n });
+  }
+  return out;
+}
+// 全卡功耗墙合计（nvidia-smi power.limit 现值口径）。静态帧未就绪时返回 null → 前端不画墙线，
+// 不拿芯片能力表或缺省 300W×卡数 之类的估算值冒充真墙。
+function gpuWallTotal() {
+  let sum = 0, n = 0;
+  try {
+    for (const g of ((global.__gpuStatic && global.__gpuStatic.gpus) || [])) {
+      const w = g && g.power_limit;
+      if (typeof w === 'number' && Number.isFinite(w) && w > 0) { sum += w; n++; }
+    }
+  } catch (e) { /* 静态帧异常：如实无墙 */ }
+  return n ? Math.round(sum) : null;
+}
+// ==== [gpu-tokcurve-1116] 生成吞吐走势（GPU 温度/功耗曲线卡叠加「token 生成吞吐」橙线）====
+// 需求：两张 GPU 曲线卡要能对着温度 / 功耗看同一时刻产出多少 token——空转、限功压缩、
+// 高温降频时吞吐掉没掉，一眼对得上来（此前只能两张卡来回切、靠时间轴脑补）。
+// 数据源直接复用 global.__pdSeries.points（仪表盘 PD 动态图的同一份逐秒桶：ticker 每秒把
+// 各端口 lastSecond.tokens 累加进该秒桶，见 samplePortMetrics 尾部）。因此：
+//  · 零新增 nvidia-smi、零新增引擎请求——只是把已在内存里的序列换个口子发出去（与 gpu-temp /
+//    gpu-power 同一条"纯内存读"纪律，可 2s 轮询）；
+//  · 与 PD 图右轴「输出 tok/s」同口径同色（橙 #fb923c），不会出现"同一个吞吐两处数字打架"；
+//  · 0 是**真实测量值**（引擎在跑但这一秒没吐 token，如空转/排队中），必须画在 0 上；
+//    **缺桶才是缺口**（引擎没起 / ticker 没采到 / 陈旧帧被跳过），前端断线留白——
+//    两者绝不可混：把 0 当缺口会抹掉"确实卡住了"的证据，把缺口画成 0 会造出"归零"假象。
+//  · 逐秒桶本身是"这一秒产出的 token 数"≈ tok/s（PD 图同口径），不做 ×采样周期 换算。
+//  · 环形保留由 __pdSeries 自己管（7200 点=2 小时），本模块不再另存一份历史。
+function gpuTokSeries(winS) {
+  const S = global.__pdSeries;
+  const pts0 = (S && Array.isArray(S.points)) ? S.points : [];
+  const nowS = Math.round(Date.now() / 1000);
+  const from = nowS - winS;
+  let i = 0;
+  while (i < pts0.length && pts0[i].t < from) i++;
+  const pts = pts0.slice(i);
+  const r1 = (v) => Math.round(v * 10) / 10;
+  const num = (v) => (typeof v === 'number' && Number.isFinite(v) && v >= 0) ? v : null;
+  // 按桶抽稀到 ≤300 点（桶内均值，与温度/功耗卡同一套手法）：60 分钟窗口也只剩 300 点。
+  const bucket = Math.max(1, Math.ceil(pts.length / 300));
+  const points = [];
+  for (let k = 0; k < pts.length; k += bucket) {
+    const seg = pts.slice(k, k + bucket);
+    let sum = 0, cnt = 0;
+    for (const p of seg) { const v = num(p.gen); if (v != null) { sum += v; cnt++; } }
+    // 整桶一个 gen 都没有（桶结构异常）就不落点 → 前端在该处断线留白，不画 0
+    if (cnt) points.push({ t: seg[seg.length - 1].t, v: r1(sum / cnt) });
+  }
+  // 统计在**原始逐秒桶**上算（抽稀桶的均值会抹平突发峰值，而峰值恰恰是"这一秒真的吐了这么多"）
+  const st = { cur: null, avg: null, min: null, max: null, max_t: null, n: 0 };
+  let sum = 0;
+  for (const p of pts) {
+    const v = num(p.gen);
+    if (v == null) continue;
+    st.cur = r1(v); st.n++; sum += v;
+    st.min = st.min == null ? r1(v) : Math.min(st.min, r1(v));
+    if (st.max == null || v > st.max) { st.max = r1(v); st.max_t = p.t; }
+  }
+  if (st.n) st.avg = r1(sum / st.n);
+  return {
+    points: points, stats: st, sample_s: bucket, raw_points: pts.length,
+    first_t: pts.length ? pts[0].t : null, last_t: pts.length ? pts[pts.length - 1].t : null,
+    now_s: nowS,
+  };
+}
+// 随 gpu-temp / gpu-power 载荷下发的子对象（字段前缀 tokg，避免与主序列混淆）
+function gpuTokPayloadPart(winS) {
+  const s = gpuTokSeries(winS);
+  const pts0 = (global.__pdSeries && Array.isArray(global.__pdSeries.points)) ? global.__pdSeries.points : [];
+  return {
+    sample_s: s.sample_s, raw_points: s.raw_points,
+    points: s.points, stats: s.stats,
+    first_t: s.first_t, last_t: s.last_t, now_s: s.now_s,
+    // 口径标签：前端据 src/unit 在 legend/meta 里写明"逐秒桶 = 全部实例该秒生成 token 数 ≈ tok/s"
+    src: 'pd-series.gen', unit: 'tok/s',
+    // 只从控制台本次启动积累（__pdSeries 不落盘）——如实告知追溯深度
+    depth_s: pts0.length ? (Math.round(Date.now() / 1000) - pts0[0].t) : 0,
   };
 }
 
@@ -9428,9 +9878,26 @@ const BENCH = (function () {
   try { fs.mkdirSync(RESULT_DIR, { recursive: true }); } catch (e) {}
 
   // ---------- 被测服务：受管实例（动态）+ bench-services.json（可选扩展，热读） ----------
+  // [bench-auth-1116] 容器化受管实例（dsv41-flash）的 /v1 需要 API_KEY；
+  // 原来的 local 服务不带 Authorization，预热/测速全被 401 打死。
+  // key 只在服务端使用（publicSvc 会剔除），前端只看到 hasKey=true。
+  function localApiKey(port) {
+    try {
+      const h = modelDetailModule.engineHeaders(port);
+      const m = /^Bearer\s+(.+)$/.exec((h && h.Authorization) || '');
+      if (m && m[1]) return m[1];
+    } catch (e) {}
+    // 模型详情模块的 key 发现是异步预热；页面在这之前打开时用 recipe .env 兜底。
+    try {
+      const txt = fs.readFileSync('/home/ll/dsv41-flash-cmp170hx-recipe/.env', 'utf8');
+      const m = /^\s*API_KEY\s*=\s*(.+)$/m.exec(txt);
+      if (m) return String(m[1]).trim().replace(/^(['"])(.*)\1$/, '$2');
+    } catch (e) {}
+    return '';
+  }
   function localSvc() {
     const port = config.vllmPort;
-    return { id: 'local', port, name: '受管实例 · :' + port, desc: '控制台当前 vLLM 后端（跟随端口自愈）', baseUrl: 'http://127.0.0.1:' + port };
+    return { id: 'local', port, name: '受管实例 · :' + port, desc: '控制台当前 vLLM 后端（跟随端口自愈）', baseUrl: 'http://127.0.0.1:' + port, apiKey: localApiKey(port) };
   }
   function services() {
     let extra = [];
@@ -13501,6 +13968,13 @@ const server = http.createServer(async (req, res) => {
     });
   }
   // ==== [strata-console] END route ====
+  // === Internal API: Model Detail [model-detail-1110] ===
+  // 仪表盘「模型信息」详细数据：架构/层数/隐藏维度/专家数/量化/上下文/引擎版本/启动时间/
+  // 模型体积，以及容器内模型路径映射回宿主路径后的 config.json 真值。
+  // 只读；API Key 只在服务端用于探测上游 /v1/models 与 /version，响应里不包含它。
+  if (pathname === '/v1/internal/model-detail') {
+    return modelDetailModule.handle(req, res);
+  }
   // === Internal API: Model Running Parameters ===
   // === Internal API: 每个 GPU 加载的模型层数 [model-layers-1105] ===
   // 只读；内部 10s 结果缓存（页面 2s 轮询不会反复触发 nvidia-smi / 读盘）。
@@ -13714,7 +14188,7 @@ const server = http.createServer(async (req, res) => {
         const all = [];
         const pushInst = (inst, runtime) => {
           try {
-            const cmdline = fs.readFileSync(`/proc/${inst.pid}/cmdline`, 'utf8').split('\0').filter(Boolean);
+            const cmdline = cmdArgv(`/proc/${inst.pid}/cmdline`);
             const p = parseServerParams(cmdline, runtime, inst.port);
             if (runtime === 'sglang') p.attention_backend = null; // sglang 无此参数，避免显示 vLLM 默认值
             else if (!p.vllm_version) p.vllm_version = detectVllmVersion(inst.pid, inst.port, cmdline); // [vllm-version-1006]
@@ -13750,7 +14224,7 @@ const server = http.createServer(async (req, res) => {
         const lsofOut = execSync(`lsof -ti:${wantPort} -sTCP:LISTEN 2>/dev/null || true`, { encoding: 'utf8', timeout: 5000 }).trim();
         for (const pid of lsofOut.split('\n')) {
           try {
-            const cmd = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0').join(' ');
+            const cmd = cmdNorm(fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0').join(' '));
             if (cmd.includes('vllm serve') || cmd.includes('vllm.entrypoints') || cmd.includes('python -m vllm')) { out = pid; runtime = 'vllm'; break; }
             if (cmd.includes('sglang.launch_server')) { out = pid; runtime = 'sglang'; break; }
           } catch (e) {}
@@ -13761,7 +14235,7 @@ const server = http.createServer(async (req, res) => {
         res.end(JSON.stringify({ runtime: null }));
         return;
       }
-      const cmdline = fs.readFileSync(`/proc/${out}/cmdline`, 'utf8').split('\0').filter(Boolean);
+      const cmdline = cmdArgv(`/proc/${out}/cmdline`);
       const params = parseServerParams(cmdline, runtime, wantPort);
       applyGenConfigDefaults(params, cmdline); // 未显式传采样参数时回落模型 generation_config
       if (runtime === 'vllm' && !params.vllm_version) params.vllm_version = detectVllmVersion(parseInt(out) || null, wantPort, cmdline); // [vllm-version-1006]
@@ -14279,6 +14753,26 @@ const server = http.createServer(async (req, res) => {
         if (!inst && ridPid.has(rec.request_id)) {
           inst = resolveInstanceByPid(ridPid.get(rec.request_id), vllmInsts);
         }
+
+        // [taggpu-docker-1110] 容器化部署（docker 独立 PID 命名空间）下插件写出的
+        // pid 恒为 1（os.getpid()=命名空间内 pid），无法映射到宿主主进程 → pid 归因失效。
+        // 故补三级兜底：① 记录自带 port（插件 DSH_ENGINE_PORT 补丁）→ 在跑实例；
+        // ② 记录自带 model（served name / 模型目录名）→ 唯一命中实例；
+        // ③ 唯一在跑实例启发式（多实例时不生效，避免误导）。
+        if (!inst && rec.port != null) {
+          const _p = parseInt(rec.port, 10);
+          if (!Number.isNaN(_p)) {
+            inst = vllmInsts.find(i => i.port === _p) || null;
+            if (inst) rec.port = _p;
+          }
+        }
+        if (!inst && rec.model) {
+          const _m = String(rec.model);
+          const _hits = vllmInsts.filter(i => (i.servedName || '') === _m
+            || String(i.modelPath || '').replace(/\/+$/, '').split('/').pop() === _m);
+          if (_hits.length === 1) inst = _hits[0];
+        }
+        if (!inst && vllmInsts.length === 1) inst = vllmInsts[0];
         rec.gpu = inst ? (inst.gpu != null ? inst.gpu : null) : null;
         // gpus = 该实例实际占用的卡列表（PP/TP 多卡实例：[0,1]）；前端据此把同一条
         // 记录同时归入 GPU0 与 GPU1 分组，并打「GPU 0+1」徽标。
@@ -14676,11 +15170,28 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  // === Internal API: PD 走势序列（仪表盘「预填充 → 输出 token 走势」卡）===
+  // GET /v1/internal/pd-series?win=180   窗口秒，钳 30–7200，缺省 600
+  // [pd-gpuw-1116] 两处改动：① 按 win **服务端裁剪**后下发（此前每次把 2 小时 7200 点整包发给
+  // 500ms 轮询，一轮 ~180KB；选 3 分钟窗口后只发 180 点，响应量降一个数量级）；
+  // ② 新增 power（GPU 总功耗逐秒序列）+ wall_w（全卡功耗墙合计），供叠第三条曲线。
+  // 前端仍按窗口二次过滤（时钟漂移/缓存帧），窗口外多带的 10s 只为首点落在左沿。
   if (pathname === '/v1/internal/pd-series') {
+    let win = 600;
+    try { win = parseInt(urlObj.searchParams.get('win'), 10) || 600; } catch (e) { win = 600; }
+    win = Math.min(7200, Math.max(30, win));
     const S = global.__pdSeries || { points: [] };
+    const nowS = Math.round(Date.now() / 1000);
+    const from = nowS - win - 10;
+    const trim = (arr) => { let i = 0; while (i < arr.length && arr[i].t < from) i++; return arr.slice(i); };
     try {
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ points: S.points }));
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      res.end(JSON.stringify({
+        points: trim(S.points || []),
+        power: trim(gpuTotalPowerSeries()),
+        wall_w: gpuWallTotal(),
+        win_s: win, now_s: nowS,
+      }));
     } catch (e) {}
     return;
   }
@@ -16002,6 +16513,8 @@ const server = http.createServer(async (req, res) => {
   // 数据源＝GPU 采样器逐秒落的纯内存历史（零子进程零 IO，可 2s 轮询）；按桶均值抽稀到 ≤300 点，
   // 60 分钟窗口的响应体量与 3 分钟窗口基本一致。
   // 口径：points[].g[卡号] = {c:核心 ℃, m:显存 ℃}，null＝该拍缺列或采样失败 → 前端断线留白，绝不插值补画。
+  // [gpu-tokcurve-1116] tokg = 同一窗口的生成吞吐子序列（points[].v = 该秒全部实例生成 token 数 ≈ tok/s，
+  // 统计取原始逐秒桶；与 PD 图同源），供卡片叠加橙色右轴曲线。缺桶=没采到→留白，0=真值→画 0。
   if (pathname === '/v1/internal/gpu-temp') {
     let win = 300;
     try { win = parseInt(urlObj.searchParams.get('win'), 10) || 300; } catch (e) { win = 300; }
@@ -16022,6 +16535,7 @@ const server = http.createServer(async (req, res) => {
   // 数据源＝GPU 采样器逐秒落的纯内存功耗历史（零子进程零 IO，可 2s 轮询）；桶均值抽稀到 ≤300 点。
   // 口径：points[].g[卡号] = {p:瓦}，null/缺键＝该拍缺列或采样失败 → 前端断线留白，绝不插值补画。
   // limits[卡号]=当前功耗上限 W（nvidia-smi power.limit，静态帧未就绪时为 null），供参考线与图例。
+  // [gpu-tokcurve-1116] tokg = 同一窗口的生成吞吐子序列（口径同温度卡），供叠加橙色右轴曲线。
   if (pathname === '/v1/internal/gpu-power') {
     let win = 300;
     try { win = parseInt(urlObj.searchParams.get('win'), 10) || 300; } catch (e) { win = 300; }
@@ -17155,6 +17669,18 @@ getVllmInstances([config.vllmPort, 8001, 8002, 8003], (insts) => {
       });
     }
   });
+});
+
+// [model-detail-1110] 装配模型详情模块：复用本文件的实例扫描/参数解析/docker 归属/
+// 模型体积探测，避免重复实现造成口径分叉。启动即预热 API Key（异步，不阻塞监听）。
+modelDetailModule.init({
+  config: config,
+  listVllmInstances: listVllmInstances,
+  listSglangInstances: listSglangInstances,
+  parseServerParams: parseServerParams,
+  dockerCidForPid: dockerCidForPid,
+  findVllmPidByPort: findVllmPidByPort,
+  probeModelRevision: probeModelRevision,
 });
 
 server.listen(config.serverPort, '0.0.0.0', () => {

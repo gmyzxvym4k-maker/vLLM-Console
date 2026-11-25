@@ -170,7 +170,9 @@ t('membwUnitMul 单位', () => G.membwUnitMul('GiB') === 1073741824 && G.membwUn
 // ============ 6. chat 裁剪 ============
 const C = load(['msgChars', 'takeMsgsByChars', 'estimatePromptTokens', 'estimatePieceTokens',
   'chatTrimCapMaxChars', 'chatTrimKeepOldChars', 'chatTrimKeepTailChars', 'trimChatMessages', 'truncateMsgContent', 'CHAT_TRIM_PLACEHOLDER']);
-t('estimatePromptTokens 多模态 parts', () => C.estimatePromptTokens({ messages: [{ content: [{ type: 'text', text: 'x'.repeat(100) }] }] }) === 90 || String(C.estimatePromptTokens({ messages: [{ content: [{ type: 'text', text: 'x'.repeat(100) }] }] })));
+// [prefill-total-row 1117] 系数改为 CJK 0.7 / 其余 0.25（英文≈4 字符/token）；
+// 旧断言 90 是「一律 0.9/字符」时代的数，英文/代码 prompt 被高估 ~3.6×。
+t('estimatePromptTokens 多模态 parts', () => C.estimatePromptTokens({ messages: [{ content: [{ type: 'text', text: 'x'.repeat(100) }] }] }) === 25 || String(C.estimatePromptTokens({ messages: [{ content: [{ type: 'text', text: 'x'.repeat(100) }] }] })));
 t('estimatePromptTokens 空/非法输入 → 0', () => C.estimatePromptTokens(null) === 0 && C.estimatePromptTokens({}) === 0);
 t('takeMsgsByChars 至少保留 1 条（不得产生空段）', () => {
   const msgs = [{ content: 'x'.repeat(5000) }, { content: 'y'.repeat(10) }];
@@ -336,7 +338,7 @@ async function ta(name, fn) {
   // ============ 10. GPU 温度历史与曲线序列（[gpu-temp-1103] 硬件监视页显存温度曲线）============
   const GT_NOW = 1780000000; // 固定"现在"（秒），窗口过滤才可判定
   const GTG = {};            // 沙箱里的 global 替身（vm context 默认没有 global 这个变量）
-  const GT = load(['GPU_TEMP_KEEP', 'appendGpuTempHistory', 'gpuTempSeries', 'gpuTempPayload'], { global: GTG, Date: { now: () => GT_NOW * 1000 } });
+  const GT = load(['GPU_TEMP_KEEP', 'appendGpuTempHistory', 'gpuTempSeries', 'gpuTempPayload', 'gpuTokSeries', 'gpuTokPayloadPart'], { global: GTG, Date: { now: () => GT_NOW * 1000 } });
   await ta('appendGpuTempHistory：逐秒落点，只存核心/显存两值', async () => {
     GTG.__gpuTempHistory = [];
     GT.appendGpuTempHistory([{ index: 0, temp: 61, temp_mem: 68 }, { index: 1, temp: 58, temp_mem: 64 }]);
@@ -436,6 +438,137 @@ async function ta(name, fn) {
     return (p.depth_s === 0 && p.live_age_s === null) || ('空态元数据错：' + JSON.stringify({ d: p.depth_s, a: p.live_age_s }));
   });
 
+
+  // ============ 10b. 生成吞吐子序列（[gpu-tokcurve-1116] 两卡橙线数据源）============
+  // 口径铁律：0 = 真实测量值（引擎在跑但这一秒没吐 token，必须照画）；缺桶 = 缺口（没采到，
+  // 前端断线留白）。两者绝不能混——把 0 当缺口会抹掉"确实卡住了"的证据，把缺口画成 0 会造出
+  // "吞吐归零"假象。下面每一条都对着其中一个方向。
+  await ta('gpuTokSeries：窗口过滤 + 抽稀 ≤300 点，raw_points 是窗口内原始桶数', async () => {
+    GTG.__pdSeries = { points: [] };
+    for (let s = 0; s < 3600; s++) GTG.__pdSeries.points.push({ t: GT_NOW - 3600 + s, prefill: 0, gen: 100 + (s % 50) });
+    const r = GT.gpuTokSeries(600);
+    if (r.raw_points !== 600) return '窗口过滤错（应 600 桶，实得 ' + r.raw_points + '）';
+    if (r.points.length > 300) return '抽稀后应 ≤300 点，实得 ' + r.points.length;
+    const r1h = GT.gpuTokSeries(3600);
+    if (r1h.raw_points !== 3600) return '1 小时窗口原始桶数错：' + r1h.raw_points;
+    return r1h.sample_s >= 12 || ('1 小时窗口桶宽应 ≥12 秒，实得 ' + r1h.sample_s);
+  });
+  await ta('gpuTokSeries：0 是真实测量值 → 保留成点（不得当缺口丢掉）', async () => {
+    GTG.__pdSeries = { points: [
+      { t: GT_NOW - 3, gen: 120 }, { t: GT_NOW - 2, gen: 0 }, { t: GT_NOW - 1, gen: 0 },
+    ] };
+    const r = GT.gpuTokSeries(60);
+    if (r.points.length !== 3) return '3 个桶应出 3 点，实得 ' + r.points.length;
+    const zeros = r.points.filter((p) => p.v === 0).length;
+    if (zeros !== 2) return '两个 0 桶应保留为 v=0（实得 ' + zeros + '）';
+    if (r.stats.cur !== 0) return '现值应为 0（引擎在跑但没吐 token），实得 ' + r.stats.cur;
+    return r.stats.max === 120 || ('峰值错：' + r.stats.max);
+  });
+  await ta('gpuTokSeries：缺桶（引擎没起/ticker 没采到）→ 不落点，前端按时间缺口断线；不拿 0 顶替', async () => {
+    GTG.__pdSeries = { points: [
+      { t: GT_NOW - 6, gen: 50 }, { t: GT_NOW - 5, gen: 60 },
+      // -4/-3 两秒完全没有桶（引擎被杀）
+      { t: GT_NOW - 2, gen: 70 }, { t: GT_NOW - 1, gen: 80 },
+    ] };
+    const r = GT.gpuTokSeries(60);
+    if (r.points.length !== 4) return '缺口不该造点，实得 ' + r.points.length + ' 点';
+    if (r.points.some((p) => p.v === 0)) return '缺口被填成了 0（会造出"吞吐归零"假象）';
+    return r.stats.n === 4 || ('有效桶计数错：' + r.stats.n);
+  });
+  await ta('gpuTokSeries：统计在原始逐秒桶上算（抽稀桶均值会抹平突发峰值）', async () => {
+    GTG.__pdSeries = { points: [] };
+    for (let s = 0; s < 600; s++) GTG.__pdSeries.points.push({ t: GT_NOW - 600 + s, gen: 100 });
+    GTG.__pdSeries.points[300].gen = 5000; // 单桶真实尖峰：抽稀后被摊成 ~150，统计必须仍抓到 5000
+    const st = GT.gpuTokSeries(600).stats;
+    if (st.max !== 5000) return '峰值应为 5000，实得 ' + st.max;
+    if (st.max_t !== GT_NOW - 300) return '峰值时刻错：' + st.max_t;
+    if (st.min !== 100) return '谷值应为 100，实得 ' + st.min;
+    return (st.avg > 100 && st.avg < 110) || ('均值应≈108，实得 ' + st.avg);
+  });
+  await ta('gpuTokSeries：非数值/负数 gen 不冒充（不入统计、不参与桶均值）', async () => {
+    GTG.__pdSeries = { points: [
+      { t: GT_NOW - 3, gen: -5 }, { t: GT_NOW - 2, gen: 'abc' }, { t: GT_NOW - 1, gen: null },
+    ] };
+    const r = GT.gpuTokSeries(60);
+    if (r.points.length !== 0) return '全非法桶不应出点，实得 ' + r.points.length;
+    const st = r.stats;
+    return (st.cur === null && st.max === null && st.avg === null && st.n === 0) || ('非法值入了统计：' + JSON.stringify(st));
+  });
+  await ta('gpuTokSeries：__pdSeries 不存在 / 空（控制台刚启动）→ 空序列不报错', async () => {
+    delete GTG.__pdSeries;
+    const a = GT.gpuTokSeries(300);
+    GTG.__pdSeries = { points: [] };
+    const b = GT.gpuTokSeries(300);
+    return (a.points.length === 0 && b.points.length === 0 && a.first_t === null && b.last_t === null) || '空态不空';
+  });
+  await ta('gpuTokPayloadPart：口径字段齐备（src/unit/depth_s + 与主序列同名字段）', async () => {
+    GTG.__pdSeries = { points: [
+      { t: GT_NOW - 30, gen: 10 }, { t: GT_NOW - 20, gen: 20 }, { t: GT_NOW - 10, gen: 30 },
+    ] };
+    const p = GT.gpuTokPayloadPart(300);
+    if (p.src !== 'pd-series.gen' || p.unit !== 'tok/s') return '口径标签错：' + JSON.stringify({ s: p.src, u: p.unit });
+    if (p.depth_s !== 30) return '追溯深度应为 30 秒，实得 ' + p.depth_s;
+    if (p.stats.cur !== 30 || p.stats.max !== 30) return '统计错：' + JSON.stringify(p.stats);
+    return (p.sample_s === 1 && p.raw_points === 3) || ('桶宽/点数错：' + JSON.stringify({ b: p.sample_s, n: p.raw_points }));
+  });
+  await ta('gpuTempPayload / gpuTok 组合：tokg 随载荷下发且与温度主序列互不干扰', async () => {
+    GTG.__gpuTempHistory = [{ t: GT_NOW - 2, g: { 0: { c: 60, m: 66 } } }, { t: GT_NOW - 1, g: { 0: { c: 61, m: 67 } } }];
+    GTG.__pdSeries = { points: [{ t: GT_NOW - 2, gen: 0 }, { t: GT_NOW - 1, gen: 250 }] };
+    const p = GT.gpuTempPayload(300);
+    if (!p.tokg || !Array.isArray(p.tokg.points)) return 'tokg 未随载荷下发';
+    if (p.points.length !== 2) return '温度主序列被 tokg 影响';
+    return p.tokg.points.length === 2 && p.tokg.stats.cur === 250 || ('tokg 内容错：' + JSON.stringify(p.tokg.points));
+  });
+
+  // ============ 10c. GPU 总功耗序列（[pd-gpuw-1116] 仪表盘走势卡第三条曲线）============
+  // 口径：全卡 power.draw 相加 = 该秒 GPU 总功耗（只算 GPU）；缺卡不补（宁可显小也不拿旧值补）；
+  // 一秒都无有效值 → 不落点（前端按缺口处理，不画 0）。墙合计取 __gpuStatic.power.limit，
+  // 静态帧未就绪一律 null（绝不 300W×卡数 估算冒充）。
+  const PW = load(['gpuTotalPowerSeries', 'gpuWallTotal'], { global: GTG });
+  await ta('gpuTotalPowerSeries：全卡相加 = 该秒 GPU 总功耗，n 带在场卡数', async () => {
+    GTG.__gpuPowerHistory = [
+      { t: GT_NOW - 2, g: { 0: { p: 120.5 }, 1: { p: 118.2 }, 2: { p: 99.1 }, 3: { p: 200.0 } } },
+      { t: GT_NOW - 1, g: { 0: { p: 100 }, 1: { p: 100 } } },
+    ];
+    const r = PW.gpuTotalPowerSeries();
+    if (r.length !== 2) return '应出 2 点，实得 ' + r.length;
+    if (r[0].t !== GT_NOW - 2 || r[0].v !== 537.8) return '4 卡相加错：' + JSON.stringify(r[0]);
+    if (r[0].n !== 4) return '在场卡数应为 4，实得 ' + r[0].n;
+    return (r[1].v === 200 && r[1].n === 2) || ('双卡秒错：' + JSON.stringify(r[1]));
+  });
+  await ta('gpuTotalPowerSeries：缺卡不补（只加在场卡，值显小且 n 如实）', async () => {
+    GTG.__gpuPowerHistory = [{ t: GT_NOW - 1, g: { 0: { p: 120 }, 2: { p: 80 } } }]; // GPU1/3 缺列
+    const r = PW.gpuTotalPowerSeries();
+    if (r.length !== 1) return '应出 1 点';
+    if (r[0].v !== 200) return '缺卡被补成满值了？实得 ' + r[0].v;
+    return r[0].n === 2 || ('在场卡数错：' + r[0].n);
+  });
+  await ta('gpuTotalPowerSeries：整秒无有效值 → 不落点（绝不画 0 W 平线冒充）', async () => {
+    GTG.__gpuPowerHistory = [
+      { t: GT_NOW - 3, g: {} }, { t: GT_NOW - 2, g: { 0: { p: null } } }, { t: GT_NOW - 1, g: { 3: { p: 'abc' } } },
+    ];
+    const r = PW.gpuTotalPowerSeries();
+    return r.length === 0 || ('无有效值的秒落了点：' + JSON.stringify(r));
+  });
+  await ta('gpuTotalPowerSeries：非法输入不炸（无历史 / 垃圾帧）', async () => {
+    delete GTG.__gpuPowerHistory;
+    const a = PW.gpuTotalPowerSeries();
+    GTG.__gpuPowerHistory = [null, { t: GT_NOW, g: null }, { t: GT_NOW, g: { 0: {} } }];
+    const b = PW.gpuTotalPowerSeries();
+    return (a.length === 0 && b.length === 0) || '垃圾帧出了点：' + JSON.stringify(b);
+  });
+  await ta('gpuWallTotal：全卡 power.limit 合计（缺列/非法值不参与）', async () => {
+    GTG.__gpuStatic = { gpus: [{ index: 0, power_limit: 300 }, { index: 1, power_limit: 300 }, { index: 2, power_limit: null }, { index: 3, power_limit: 250.4 }] };
+    const w = PW.gpuWallTotal();
+    return w === 850 || ('墙合计应 850（300+300+250.4 四舍五入），实得 ' + w);
+  });
+  await ta('gpuWallTotal：静态帧未就绪 / 全无墙字段 → null（不拿 300×卡数 估算冒充）', async () => {
+    delete GTG.__gpuStatic;
+    const a = PW.gpuWallTotal();
+    GTG.__gpuStatic = { gpus: [{ index: 0 }, { index: 1 }] };
+    const b = PW.gpuWallTotal();
+    return (a === null && b === null) || ('无墙时应为 null，实得 ' + JSON.stringify([a, b]));
+  });
 
 // ============ 15. 脚本模型快启参数下发 [spec-dflash-1103] ============
 // 背景（09-26「参数三跳」铁律的第三跳断点）：plan 的 dflash 分支此前只 push 警告、从不设
@@ -638,6 +771,95 @@ function loadPlanChain(totalmemGiB) {
     return true;
   });
 }
+
+  // ============ 17. 并发预填充"总量"口径 [prefill-total-row 1117] ============
+  // 现象（用户报）：并发请求卡里「预填充中」各行显示的 token 总数都一样、且随上一批
+  // 请求完成而变，进度条要么刚进来就 100% 要么分母乱跳。
+  // 根因：总量取的是「上一批 prefill 的平均值」，不是这一条请求自己的 prompt。
+  {
+    const vg = { __liveStreams: null, __taskCrid: null };
+    const PT = load(['estimatePromptTokens', 'promptTextString', 'resolvePrefillTotalUncached',
+      'growPrefillTotalWhilePrefilling', 'liveIndexByCrid', 'liveEntryForRow'], { global: vg });
+
+    t('estimatePromptTokens：中文 0.7 / 其余 0.25 分流（旧实现一律 0.9，英文高估 ~3.6×）', () => {
+      const zh = PT.estimatePromptTokens({ messages: [{ role: 'user', content: '字'.repeat(1000) }] });
+      const en = PT.estimatePromptTokens({ messages: [{ role: 'user', content: 'a'.repeat(4000) }] });
+      if (Math.abs(zh - 700) > 5) return '中文 1000 字应 ≈700，实得 ' + zh;
+      if (Math.abs(en - 1000) > 5) return '英文 4000 字符应 ≈1000，实得 ' + en;
+      return true;
+    });
+    t('estimatePromptTokens：prompt / input / tools 也计入（旧实现对它们返回 0 → 总量 0 → 整条进度条消失）', () => {
+      const a = PT.estimatePromptTokens({ prompt: 'a'.repeat(4000) });
+      const b = PT.estimatePromptTokens({ input: [{ content: 'a'.repeat(4000) }] });
+      const c = PT.estimatePromptTokens({
+        messages: [{ role: 'user', content: 'hi' }],
+        tools: [{ type: 'function', function: { name: 'f', description: 'a'.repeat(4000), parameters: {} } }],
+      });
+      if (!(a > 900 && a < 1100)) return 'prompt 4000 字符应 ≈1000，实得 ' + a;
+      if (!(b > 900 && b < 1100)) return 'input 4000 字符应 ≈1000，实得 ' + b;
+      if (!(c > 900)) return 'tools 定义必须计入，实得 ' + c;
+      if (PT.estimatePromptTokens({}) !== 0) return '空 body 应 0（无分母，不编造）';
+      return true;
+    });
+    t('promptTextString：completions/responses 的 prompt 文本抽取（供引擎 /tokenize 精确计数）', () => {
+      if (PT.promptTextString({ prompt: 'abc' }) !== 'abc') return 'prompt 字符串';
+      if (PT.promptTextString({ prompt: ['a', 'b'] }) !== 'a\nb') return 'prompt 数组';
+      if (PT.promptTextString({ input: [{ content: 'x' }] }) !== 'x') return 'input content';
+      if (PT.promptTextString({ messages: [{ role: 'user', content: 'x' }] }) !== null) return '仅 messages 无 prompt 文本必须 null';
+      return true;
+    });
+    t('并发预填充总量：各行 = 各自 prompt − 命中，不再共用批次平均值', () => {
+      const short = PT.resolvePrefillTotalUncached({ promptTokens: 4000, cachedRatio: 0 });
+      const long = PT.resolvePrefillTotalUncached({ promptTokens: 40000, cachedRatio: 0 });
+      if (short !== 4000 || long !== 40000) return '各行总量应各自独立，实得 ' + short + '/' + long;
+      const agg = PT.resolvePrefillTotalUncached({ promptTokens: 0, aggFallback: 9000 });
+      if (agg !== 9000) return '仅「无本请求 prompt」才回落聚合平均值，实得 ' + agg;
+      return true;
+    });
+    t('总量命中扣减：本请求真值优先，ratio 只作回落；全命中留 1 不给 0', () => {
+      if (PT.resolvePrefillTotalUncached({ promptTokens: 1000, cachedTokens: 0, cachedRatio: 0.5 }) !== 1000) return 'cached=0 真值不得被 ratio 覆盖（新请求真值 0 命中）';
+      if (PT.resolvePrefillTotalUncached({ promptTokens: 1000, cachedTokens: 200, cachedRatio: 0.5 }) !== 800) return '真值 200 → 800';
+      if (PT.resolvePrefillTotalUncached({ promptTokens: 1000, cachedRatio: 0.5 }) !== 500) return '无真值按全局 ratio';
+      if (PT.resolvePrefillTotalUncached({ promptTokens: 1000, cachedTokens: 1000 }) !== 1) return '全命中留 1（否则前端 0/0 整条进度条消失）';
+      if (PT.resolvePrefillTotalUncached({ promptTokens: 1000, cachedTokens: 5000 }) !== 1) return '命中数不得超 prompt';
+      return true;
+    });
+    t('预填充中 done 顶到分母 → 抬分母，进度条不在中途钉死 100%', () => {
+      if (PT.growPrefillTotalWhilePrefilling(1000, 300) !== 1000) return '未顶到不得改分母';
+      const g = PT.growPrefillTotalWhilePrefilling(1000, 1200);
+      if (!(g >= 1200)) return '抬后分母必须 ≥ done，实得 ' + g;
+      if (g / 1200 < 0.93) return '抬后 done/分母应 ≈95%，实得 ' + (g / 1200).toFixed(3);
+      if (PT.growPrefillTotalWhilePrefilling(1000, 1000) <= 1000) return '正好顶到（1000/1000）也必须抬，否则 100% 干等';
+      if (PT.growPrefillTotalWhilePrefilling(0, 500) < 500) return '分母 0/空时也要给出 ≥done 的分母';
+      return true;
+    });
+    t('行 → 该请求自己的 tee 条目（boundLive / crid / taskId→crid；直连流量必须 null）', () => {
+      const e1 = { id: 'LIVE-1', clientReqId: 'crid-1', promptTokens: 1234 };
+      const e2 = { id: 'LIVE-2', clientReqId: 'crid-2', promptTokens: 5678 };
+      vg.__liveStreams = { map: new Map([['LIVE-1', e1], ['LIVE-2', e2]]) };
+      vg.__taskCrid = new Map([['T7', 'crid-2']]);
+      const by = PT.liveIndexByCrid();
+      if (by.get('crid-1') !== e1) return 'crid 索引错';
+      if (PT.liveEntryForRow({ crid: 'crid-1' }, by) !== e1) return 'crid 路径错';
+      if (PT.liveEntryForRow({ taskId: 'T7' }, by) !== e2) return 'taskId→crid 路径错';
+      const bound = { id: 'LIVE-2' };
+      if (PT.liveEntryForRow({ boundLive: bound }, by) !== bound) return 'boundLive 应最优先';
+      if (PT.liveEntryForRow({ ip: '1.2.3.4', crid: null, taskId: null }, by) !== null) return '直连流量必须 null（回落聚合口径，不编造）';
+      return true;
+    });
+    t('并发 4 请求模拟：各行总量互不相同、6s 内无行提前 100%（旧口径会）', () => {
+      const prompts = [3000, 8000, 20000, 60000];
+      const batchAvg = 9000; // 旧逻辑：上一批 prefill 平均值，四行共用
+      const totals = prompts.map((p) => PT.resolvePrefillTotalUncached({ promptTokens: p, cachedRatio: 0 }));
+      if (new Set(totals).size !== prompts.length) return '总量必须按请求区分，实得 ' + totals.join(',');
+      if (totals.indexOf(batchAvg) >= 0) return '不得出现批次平均值';
+      // 引擎 1000 tok/s 分摊到 4 并发，各行已跑 6s
+      const perSec = 1000 / 4;
+      const pct = totals.map((t) => Math.round(Math.min(t, perSec * 6) / t * 100));
+      if (pct.some((x) => x >= 100)) return '6s 内不应有行 100%，实得 ' + pct.join(',');
+      return true;
+    });
+  }
 
   // ============ 报告 ============
   console.log(`单元测试：通过 ${pass} / 失败 ${fail}`);

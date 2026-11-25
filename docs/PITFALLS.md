@@ -63,6 +63,7 @@
 - 流程固定：scp 到 `/tmp` → `node --check` → 替换 `/home/ll/deploy/{server.js,index.html}` →（仅后端改动才）`systemctl --user restart`。
 - 每次替换前留 `<文件>.bak-<主题>-<月日>` 备份。09-23 曾出现「线上 = 旧基线 + bench 补丁，本地还含未上线改动」的分叉，diff/部署稍有不慎就把别人的半成品推上线。**动手前先和线上 diff。**
 - 线上有 3 个 `.bak-*` 文件属 root 且权限 0111，ll 用户 rsync 必报 Permission denied——不是遗漏，要取得加 sudo。
+- **11-16 再踩分叉（[gpu-tokcurve-1116] 现场）**：本仓库 `server.js`/`index.html` 落后线上两版——线上有 `[model-detail-1110]`（`model-detail.js`、`engineHeaders`、API Key 服务端自动发现）、DSV4.1 配置标签等，本地都没有；若按「本地改完整体覆盖」上线，会把已上线功能打掉。**正确姿势**：① 先 `scp` 线上件回本地 diff，确认分叉范围；② 以**线上为基线**打补丁（`git diff -- 目标文件 > x.diff`，再 `patch -p0` 到线上副本，个别 hunk 因上下文不同手补）；③ 对「线上+补丁」跑全套回归（不是对本地跑）；④ 上线后把线上件回写进仓库并补齐缺失模块（如 `model-detail.js`），让仓库 = 线上，下次不再分叉。判断分叉的最快信号：`diff` 里出现 `<`（线上独有）而你没有对应 `>`（本地新增）。
 
 ### 9. 密钥文件入库风险
 
@@ -175,6 +176,23 @@
 - **有效手法：给绘制类断言做变异自测**。canvas 在桩里是空函数，用 Proxy 换成算子记录器后就能断言"画了什么"（阈值线文字、每条序列的子路径数、线尾打点数）；再逐条把实现改坏（关时间断线 / 关 null 断线 / 不画阈值线 / 去掉打点），确认每种改法都有对应场景变红——否则极易写出永远为真的空转断言（本次第一轮就是这样：两种缺采判据互相遮蔽，变异掉一条照样"通过"）。
 - **落点**：`server.js` `appendGpuTempHistory`/`gpuTempSeries`/`gpuTempPayload` + 路由；`index.html` 卡 `storageGpuTempCard` + `gpuTemp*` 系列函数（`PAGE_VERSION=20261103-r53`）；回归 unit 59/0、pages 全场景 0 失败；回滚 `deploy/{server.js,index.html}.bak-gputemp-1103-1438`。
 
+### 14f-3. 曲线卡叠「生成吞吐」：双轴 + 0 与缺口必须分开（11-16，页面 r60）
+
+- **需求**：GPU 温度曲线 / 功耗曲线卡里加 token 生成吞吐曲线。做法是复用仪表盘 PD 动态图已有的逐秒桶 `__pdSeries`（各端口 `lastSecond.tokens` 按秒累加），随 `gpu-temp` / `gpu-power` 载荷下发 `tokg` 子序列——**不要再造一份历史、也不要新增 nvidia-smi/引擎请求**（同一份吞吐两个来源必然打架，还会多一份环形缓冲要维护）。
+- **坑一（量与量级，必须双轴）**：℃ / W（几十~几百）与 tok/s（几百~几万）差几个数量级，共用一根线性轴会把吞吐压成贴着 x 轴的一条看不见的线。右轴独立缩放，且**用 p95 而不是最大值定档**：窗口内一次突发尖峰不该把常态曲线压扁（与 PD 图右轴同一条理由），超刻度值钳在顶端而不是把轴撑爆。
+- **坑二（0 ≠ 缺口）**：这一层最容易写错。`0` 是**真实测量值**（引擎在跑但这一秒没吐 token：空转、排队、限流）；**缺桶**才是缺口（引擎没起 / ticker 没采到 / 陈旧帧被跳过）。把 0 当缺口丢掉会抹掉「确实卡住了」的证据；把缺口画成 0 会造出「吞吐归零后又起来」的假象。前端因此走两条断线路径：`p.v == null` 断 + 相邻桶时间差 > 3×`sample_s` 断，0 照画在 0 位置。
+- **坑三（抽稀桶宽必须与点间隔一致）**：同 14f-2——服务端抽稀后返回的 `sample_s` 若与实际点间隔不一致，断线判据会把正常步长当缺口，整条线碎成散点。仿真 fixture 里 `tokg.sample_s` 与点间隔同为 15s 才测得出真形态。
+- **坑四（绘制顺序会牵动既有断言）**：橙线画在**网格/阈值线之后、逐卡序列之前**——既保证它是背景参照不盖主曲线，又让「最后 N 组 stroke = 逐卡序列」的既有绘制断言口径不变（新增线若画在末尾，老断言会假失败，然后很容易顺手把好断言改松）。
+- **坑五（同秒重复计数）**：PD 桶此前只要 `tk.lastSecond` 存在就累加；采样抖动令同一秒跑两轮时，第二轮 `now-lastTime<500` 不换 lastSecond，却仍把上一帧 tokens 再加一遍 → 该秒桶虚高一倍。现按 `lastSecond.at` 新鲜度 ≤3s 才计入（陈旧帧跳过 = 该秒不建桶 → 断线留白）。
+- **有效手法**：给这条叠加层做 3 组变异自测——把 0 当缺口、去掉时间缺口断线、不调 overlay 函数，三种改法分别让「全 0」「缺桶」「叠加层」场景变红；再用 Chrome headless + CDP 注入页面级 fetch 桩喂合成载荷截图（本机无 NVIDIA 卡也能验形态），并实测取消勾选后橙线与右轴双双消失、主曲线逐像素不变。
+- **落点**：`server.js` `gpuTokSeries`/`gpuTokPayloadPart`（挂在 `gpuTempPayload` / `gpuPowerPayload` 的 `tokg` 字段）+ ticker PD 桶新鲜度判据；`index.html` `drawGpuTokOverlay`/`gpuTokLegendSpan`/`gpuTokShow` 与两卡 `render*/draw*`（`PAGE_VERSION=20261116-r60`）；回归 unit 87/0、pages 0 失败。
+
+### 14f-4. 走势卡断言的两个假失败形态：locale 与累加记录器（11-16，页面 r61）
+
+- **坑一（locale）**：`new Date(t*1000).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit',second:'2-digit'})` 在 Node 桩里跟随系统 locale，本机是 `en-US` → 输出 `06:13:20 AM`；按 `^\d{2}:\d{2}:\d{2}$` 精确匹配会得到 0 条命中，看起来像"时间刻度根本没画"。断言要么放宽到 `(\s?[AP]M)?`，要么钉死 locale（`toLocaleTimeString('zh-CN', …)`，页面里其它曲线卡就是这么写的，值得统一）。
+- **坑二（累加记录器 + 轮询重画）**：仪表盘 PD 图 500ms 一轮独立轮询，`_dashEvery(loadPdSeries, 500)` 在启动时**按引用**登记了原函数；场景里 `w.loadPdSeries = () => Promise.resolve()` 只能拦住之后的手动调用，拦不住已登记的定时器 → 一次场景内会重画十几次，画布记录器（`rec.ops/text`）是累加的，于是"时间刻度 85 个"这种断言实际是 17 次重画的叠加。断言必须**去重后计数**（`[...new Set(texts)]`），或者只在"最后一次绘制"上做判断（记录器按 draw 分帧）。
+- 两条都属于"看起来在测绘制，其实在测仿真夹具/调度"的形态，与 14f-2 的 `sample_s` 坑同源：**断言口径必须与实际产出的形态对齐**。
+
 ### 14g. SimpleCPU 池不进 /dev/shm：「驻留 0.7 GiB」恒定是杂项噪音（10-17，前端已上线）
 
 - **症状**：vLLM 页「CPU KV 二级缓存」卡显示 `驻留 0.7 GiB（/dev/shm 实测）· 容量占用 0.5%`，跑多久都不动。
@@ -183,6 +201,16 @@
 - **修法**：前端（vllm.html，零重启已上线）simple 主值改「锁页池 · 启动即满配」、撤假的「容量占用 0.5%」、无真值的列一律 `--`（宁缺毋假）。后端（server.js，**入库待重启窗口**）接官方 0.31 的 `vllm:simple_kv_offload_*` 族：`info{capacity_blocks}` / `used_blocks`（在飞+命中钉住，官方 HELP 明示**不含可驱逐缓存块** → 不是已存量）/ `pending_store_blocks` / `load_blocks_total`（实测 3355 块/1 钉住/6819 累计回载 ≈325 GiB）。
 - **解析坑**：`parseMetrics` 键格式是 `name|JSON`（标签已转 JSON），取 `capacity_blocks` 必须 `JSON.parse(k.substring(k.indexOf('|')+1))`，拿 Prometheus 原文正则 `capacity_blocks="3355"` 匹配不到；`_created` 伴生序列靠 `startsWith(name + '|')` 的 `|` 边界天然排除。
 - **上游无「已存缓存量」gauge**——想显示真实驻留占比只能再加 rt-patch（同 14d 遗留），当前以命中率+回载 token 观察缓存效果。
+
+### 14h. 并发预填充「总量」用批次平均值冒充每请求 + `/tokenize` 在大 prompt 上是真开销（11-17，页面 r62，已上线）
+
+- **症状（用户报）**：并发请求卡里每条「预填充中」行的 `已算 / 总数 tok 待算` 总数**都一样**，还随上一批请求完成而变；进度条于是"不正常"——短请求一进来就 100%，长请求永远走不到头。
+- **根因**：vLLM 路径的总量取 `rt.lastPrefillUncached || avgUncachedTokens`，那是**上一批 prefill 的平均值**（vLLM 0.30 没有每请求 prefill 真值，只有聚合直方图）。并发时各请求 prompt 长短相差几十倍（实测线上 156k–312k token 混跑），同一个平均总量对每一行都是错的。教训与 09-22「宁返 null」同源：**聚合口径只能描述整体，不能冒充个体**；个体口径要么每请求实测，要么明确标「估」并给出可对账的基准（本处 = 该请求自己的 prompt）。
+- **每请求 prompt 从哪来**：代理层转发时本来就捕获了 body，字符估算即可（`messages`/`prompt`/`input`/`system`/`tools` 都要吃进来，旧实现只认 `messages`，`/v1/completions`、`/v1/responses` 一律估出 0 → 总量 0 → 前端连进度条都不显示）；系数别用一律 0.9 tok/字符（英文/代码高估 ≈3.6×）。真值两条零风险通道：**回包 `usage.prompt_tokens`**（引擎自己算的，`teeSseStream` 里必须在 `choices` 判空**之前**处理——usage 帧通常 `choices: []`，顺序错了整帧丢弃）+ 小 prompt 才调 `/tokenize`。
+- **`/tokenize` 别对长 prompt 无脑调**：实测延迟随长度线性（10k 字符 ≈30ms、65k ≈140ms、222k ≈430ms；102k token 的 prompt ≈430ms）。线上 prompt 常年 15–30 万 token，每条多一次 0.5–1.3s 的 tokenize 会占住引擎 API server 的串行 CPU，6 并发就是数秒额外排队——**拿进度条精度换吞吐不值得**。门控：估算 >16k token 直接用字符估算（前端标 `≈`），真值交给回包 usage。
+- **命中扣减系数别用"总量平均"**：引擎累计命中率混着历史流量形态；近 1h **token 加权**命中率也被少数大 miss 拉偏（实测 97.5%，而典型 240k prompt 真值 99.8% → 凭空多出近 6000 token 假待算量）；改用**近 1h 逐请求命中率中位数**（实测 99.7%）。单请求仍可能整段 miss：此时估算偏小，靠「done ≥ total 就把分母抬到 done/95%」自校正——**宁可低估（能自愈），绝不把"平均 miss"当每一条都得算**。
+- **已算量的计时锚**：预填充行要用「首次观察到处于 prefill 的时刻」当锚，不能用「自请求出生起算」——后者含排队几十秒，分摊速率 × 排队时长直接顶到总量，进度条一开就 100%（并发场景尤甚）。
+- **回归写法**：`computeConcurrencyDetails` / `buildSglangActiveRequests` 能从 server.js 整段切进 vm，喂合成 metrics + 合成 live 流跑真函数（新 `tests/prefill-total.test.js` 8/0）；配变异自测：把总量改回 `rt.lastPrefillUncached || avgUncachedTokens` → 立刻 2 条红。页面侧只断言前端渲染语义（分母/宽度/tooltip/`≈`），后端口径必须由这种跑真函数的集成测试守。
 
 ### 15. chroot 搭建的琐碎坑
 

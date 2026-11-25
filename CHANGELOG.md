@@ -1,6 +1,25 @@
 # 更新日志
 
-## 2026-11-22 [mem-swap-1122] 内存两行位置对调：大字=已用/总量 GB、小字=百分比（页面 r73）
+## v1.2.0 — 2026-11-25
+
+自 [v1.1.0](#v110--2026-10-16) 以来的第三次正式发布：**45 次提交、141 个文件、+49,769 / −331 行**。页面版本戳 `20261122-r73`，与生产环境（受管机 8889 控制台）逐字节一致。
+
+### 本版亮点
+
+- **仪表盘传感器 KPI 重排（r63–r73）**：四张独立 KPI 卡收成一张「传感器汇总」卡并搬回仪表盘首屏（「GPU 概览」标签取消），卡内四分区——显存 | 内存左右两列、利用率·CPU、功耗·核心/显存温度、逐卡明细竖排；显存温度升为大字并按显存自己的 85/95 阈值着色（不套核心 70/85）；「显示设置」注册表扩到 23 项，存量 localStorage 配置零迁移。
+- **曲线可观测性（r60 / r61）**：GPU 温度 / 功耗曲线叠 token 生成吞吐橙线——复用 PD 逐秒桶，零新增采样；**0 是真实值、缺桶才断线**，顺带修掉「同一秒重复计数」；预填充→输出走势卡新增 3/10/30/60 分钟窗口（`?win=` 服务端裁剪，500ms 轮询响应量降一个数量级）+ GPU 总功耗绿线（第三条独立右轴）。
+- **并发预填充总量按请求算（r62）**：总量 = 本请求 prompt − 命中估算，prompt 由代理 tee 捕获、`/tokenize` 只在估算 ≤16k 时调用（长 prompt 上的 tokenize 会占住引擎 CPU，拿进度条精度换吞吐不划算）；命中扣减改用「近 1h 逐请求命中率中位数」；已算量以「首次观察到处于 prefill」为锚。新增 `tests/prefill-total.test.js`（8 用例 + 变异自测）。
+- **容器引擎可观测性（11-10 / 11-11）**：仪表盘「模型详情」卡（引擎版本、容器镜像启动时刻、GPU/TP×PP、模型文件分片、`config.json` 架构与 exl3 量化位宽；容器内 `/models/...` 按 docker mounts 映射回宿主读取，`/v1/models` 探测统一带服务端密钥）；崩溃记录识别**容器重建**为 `CONTAINER_REBUILD`（`docker ps` CreatedAt ±10min 判据）并从 `docker logs --timestamps`（RFC3339，容器时区 UTC）定位根因，不再把重建误报成崩溃。
+- **dsv41-config 权重变体与默认启动项（11-11 ~ 11-22）**：权重变体启停/切换、默认启动快照（运行中 cmdline 或 `.env` 两种来源）、「启动模型时自动套用默认配置」（fail-closed，start.sh 前写回 `.env`），快照落 `recipe/logs/default-start.env`（600）。
+- **复现材料成体系入库**：DeepSeek-V4.1-Flash 四卡 CMP170HX 全链（部署手册 / 验收报告 / 250W 对照与可移植性评估 / `ops/tep4/` 启停与基准脚本 / `docs/data/` 原始基准 jsonl，报告数字可复现）；CMP170HX 解锁·Gen3·SM 系列、DFlash2-PP 修复、PP4 与 hybrid、2.9/3.5/mix3 bpw A/B 等 8 组实测报告；27B-W8A8 启停脚本与噪声扫描工具。
+- **仓库卫生**：`reports/` 里一处外泄的上游 `sk-` API key 已打码；`.gitignore` 排除 CodeGraph 本地索引与两个与本控制台无关的演示作品；本次发布后 `origin/main` 与工作区一致。
+
+### 明细（按日期）
+
+---
+
+
+### 2026-11-22 [mem-swap-1122] 内存两行位置对调：大字=已用/总量 GB、小字=百分比（页面 r73）
 - 需求：「84% 与 210 / 251.6 GB 这两个位置对调」。
 - **改法**：内存子块里两个值元素对调位置并换 class——`#memUtilSub`（GB 数）升成 `.kpi-value`（17px 粗体、蓝色），`#memUtil`（百分比）降成 `.kpi-sub`（12px 小字）；进度条仍在两者之间。改后与左边「GPU 显存」完全同构：`label / 容量大字 / 进度条 / 百分比小字`（显存 `316.7/320 GB` + `99% 已使用`，内存 `210 / 251.6 GB` + `84%`）。
 - **id 跟内容走、不跟位置走**：`#memUtilSub` 仍写 GB 数、`#memUtil` 仍写百分比，`renderMemCard` 的取数/写入/轮询**一行没改**（只加注释说明这层对应关系，免得下次维护按位置改错元素）。
@@ -9,7 +28,7 @@
 - **部署（已上线 .127）**：`scp /tmp` → 两端 sha256 一致（`0d5adf8…`）→ 备份 `index.html.bak-mem-swap-1122`（r72、843,248 字节）→ 替换（844,793 字节）→ `dsh-console` 不重启（MainPID 1637、start time 11-21 23:36:35 不变）。
 - **上线验证**：`http://192.168.1.127:8889/` HTTP 200 / 844,793 字节、与本地 sha256 完全相同、页内 `PAGE_VERSION=20261122-r73`；真实浏览器实测「内存」区大字 `210 / 251.6 GB`（蓝）、小字 `84%`（橙，>60 档）、橙条居中，与左侧「GPU 显存」同版式。
 
-## 2026-11-22 [pergpu-nolabel-1122] 逐卡区去掉分区标题「逐卡明细」（页面 r72）
+### 2026-11-22 [pergpu-nolabel-1122] 逐卡区去掉分区标题「逐卡明细」（页面 r72）
 - 需求：「逐卡明细 这几个字不要」。
 - 改动一行 DOM：删掉第四分区里的 `<div class="kpi-label">逐卡明细</div>`，只留 `#gpuPerGpu` 四行数据。行首直接贴分区左沿，且与左侧三区的 `label` 同一条基线（实测 chip top 24 == label top 24，不再多一行标题把数据往下压）。
 - 顺带变矮：该区内容从「标题 + 4 行」降到 4 行，卡内最高分区 113 → 95px，**整卡高度 115 → 97px**；其余三区内容、id、取数零改动。
@@ -17,7 +36,7 @@
 - 回归：`node tests/pages.test.js index.html` **场景失败数 0**（本次只删一个 DOM 节点，不涉契约）。
 - **部署（已上线 .127）**：scp `/tmp/index.html.pergpu-nolabel-1122` → 两端 sha256 一致（`7c0241b…`）→ 备份 `index.html.bak-pergpu-nolabel-1122`（r71、842,797 字节）→ 替换（843,248 字节）→ `dsh-console` 不重启（MainPID 1637、start time 11-21 23:36:35 不变）。上线验证：`http://192.168.1.127:8889/` HTTP 200 / 843,248 字节、与本地 sha256 完全相同、页内 `PAGE_VERSION=20261122-r72`；`grep 'kpi-label">逐卡明细'` 命中 0（只剩 GPU 显存 / 内存 / 利用率 / 功耗温度 四个 label）；真实浏览器实测四行 GPU0–3 首行紧贴 label 基线、卡高 97px。
 
-## 2026-11-22 [kpi-vram-mem-1122] 显存+内存并成一区、逐卡明细搬进第四区（页面 r71）
+### 2026-11-22 [kpi-vram-mem-1122] 显存+内存并成一区、逐卡明细搬进第四区（页面 r71）
 - 需求（两句连做）：①「把内存和显存放一个卡片」（截图箭头：内存那块挪到显存旁边）；②「把 GPU0–GPU3 的数据放现在内存的位置，按图 2 那样排列」（每卡一行竖排）。
 - **分区结构**（卡内四等分不变，只是内容换位）：
   - **第一区 = 显存 | 内存 左右两列**：`.kpi-sec-split` 由列向改横排、内层 `.kpi-subsec` 才是列向内容块（两块各自仍是 `label / 大数字 / 进度条 / 副标`），两列之间一条竖线 + 12px 留白。两块都是「容量 + 进度条 + 用量」，并排看最直接，且比上下堆叠矮：整卡高度 **130 → 115px**。
@@ -38,7 +57,7 @@
 - **上线验证**：`http://192.168.1.127:8889/` HTTP 200 / 842,797 字节，与本地 `index.html` sha256 完全相同；页内 `PAGE_VERSION=20261122-r71`。真实浏览器（headless Chromium 直连 .127）实测：显存 `316.7/320 GB`（红条）+ 内存 `84% · 210 / 251.6 GB`（橙条）**同一分区左右两列**、逐卡明细 `GPU0 99% · 79.3/80GB · 211W · 45°C / 显存 57°C` 等四行竖排在原「内存」位置，卡高 115px；5 个 `VLLM::Worker` + 1 个 APIServer 全程未变（未重启控制台）。
 - **部署（已上线 .127）**：先取线上件比对，确认线上 == `git HEAD` 的 r69（两边 sha256 均为 `69c0401…`，**无分叉**，不会像 11-13 那次把别人已上线的改动覆盖掉）；`scp` 到 `/tmp/index.html.kpi-vram-mem-1122` → 两端 sha256 一致（`0ca3028…`）→ 备份 `index.html.bak-kpi-vram-mem-1122`（r69、836,457 字节）→ 替换（842,797 字节）→ `dsh-console` **不重启**（MainPID **1637**、start time 仍是 11-21 23:36:35；`index.html` 每请求读盘，前端刷新即生效）。
 
-## 2026-11-21 [memtemp-big-1121] 显存温度升为大字：功耗·温度区变成「功耗 / 核心最高 / 显存最高」三个并排（页面 r69）
+### 2026-11-21 [memtemp-big-1121] 显存温度升为大字：功耗·温度区变成「功耗 / 核心最高 / 显存最高」三个并排（页面 r69）
 - 需求：显存温度放上面大字位置 —— 上一版只是把括号里的灰字放大，用户的真实诉求是让它和功耗、核心温度同级。
 - **形态**：「显卡功耗 · 温度」区从两个大数字（`182` 功耗 / `29.0` 核心最高）改为**三个并排**：新增 `#gpuMemTemp` 大字显示跨卡最高显存温度（实测线上 `48`），副标 `°C 显存最高`。
 - **语义与着色**（这一条是重点，显存温度不能用核心温度的档）：
@@ -51,7 +70,7 @@
 - 回归：`node tests/pages.test.js index.html` **场景失败数 0**。
 - 发布：`scp` → 远端 sha256 比对 → 备份 `index.html.bak-memtemp-big-1121` → 替换 → `dsh-console` 不重启（前端刷新即生效）。
 
-## 2026-11-21 [temp-sub-big-1121] 显卡功耗·温度区副标放大，「显存最高」那个数做成醒目数字（页面 r68）
+### 2026-11-21 [temp-sub-big-1121] 显卡功耗·温度区副标放大，「显存最高」那个数做成醒目数字（页面 r68）
 - 需求：红框里「（最高卡 · 显存最高 45）」做大。
 - **原状**：`#tempSub` 是 10px 灰字，括号里塞了「最高卡 · 显存最高 45」，既没有单位、又和前面的 `°C` 重复；显存温度在 CMP 卡上比核心更关键，却几乎看不见。
 - **改法**：副标 **10 → 13px**；「显存最高」的数用 `<b class="kpi-sub-strong">` 渲染成 **14px 加粗紫色**（与上面 `29.0` 核心温度同色系，一眼区分「核心 29 / 显存 45」）；文案改为 `°C（最高卡）· 显存最高 45°C`，补上单位、去掉重复。
@@ -61,7 +80,7 @@
 - 回归：`node tests/pages.test.js index.html` **场景失败数 0**。
 - 发布：`scp` → 远端 sha256 比对 → 备份 `index.html.bak-temp-sub-big-1121` → 替换 → `dsh-console` 不重启（前端刷新即生效）。
 
-## 2026-11-21 [kpi-pergpu-1121] 逐卡明细合并成一条——每卡一格，利用率/显存/功耗/温度放一起（页面 r67）
+### 2026-11-21 [kpi-pergpu-1121] 逐卡明细合并成一条——每卡一格，利用率/显存/功耗/温度放一起（页面 r67）
 - 需求：红框里那些逐卡徽章「放一堆」——同一张 GPU 的信息原先被拆在两个分区里各列一遍。
 - **问题**：`GPU0` 在「GPU 显存」区出现一次（`GPU0 7% · 52.3/80GB`），又在「显卡功耗 · 温度」区出现一次（`GPU0 46W · 25°C / 显存 40°C`）。要看一张卡的完整状态得左右横跳，还占掉两处竖向空间。
 - **做法**：卡片结构改成「上面四分区一行 + **卡底逐卡明细一条**」——`.kpi-tri` 改列向、新增 `.kpi-secs` 包住四个分区、卡底新增 `#gpuPerGpu`（横线分隔）。每卡一格把 **利用率 / 显存占用 / 功耗 / 核心温度 / 显存温度** 放在一起：`GPU0 7% · 52.3/80GB · 46W · 25°C / 显存 40°C`；四卡排一行，窄屏自动换行；每个 chip 带完整 tooltip。
@@ -73,7 +92,7 @@
 - 回归：`node tests/pages.test.js index.html` **场景失败数 0**。
 - 发布：`scp` → 远端 sha256 比对 → 备份 `index.html.bak-kpi-pergpu-1121` → 替换 → `dsh-console` 不重启（前端刷新即生效）。
 
-## 2026-11-21 [kpi-back-to-dash-1121] 「传感器汇总」卡搬回仪表盘首屏、撤掉独立标签，并做布局优化（页面 r66）
+### 2026-11-21 [kpi-back-to-dash-1121] 「传感器汇总」卡搬回仪表盘首屏、撤掉独立标签，并做布局优化（页面 r66）
 - 需求：GPU 概览要放到仪表盘，布局得优化 —— 即上一版新建的「GPU 概览」标签作废，卡回到仪表盘首屏。
 - **回到仪表盘**：删掉整个 `#tab-gpuoverview` 页面与导航里的「GPU 概览」标签，卡内四分区（显存 / 利用率·CPU / 功耗·温度 / 内存）原样搬回 `#tab-dashboard` 顶部——就是原先四张独立色带卡的位置。行容器 id 仍是 `dashKpiRow`、分区 id 与所有数值 id **一个没改**，`refreshDashboard` 等写入方按 id 取值，取数与 500ms/2s 轮询零改动；`switchTab` 无需任何改动（标签从 DOM 消失即从「⚙ 设置」列表消失）。
 - **布局优化四处**：
@@ -87,7 +106,7 @@
 - 回归：`node tests/pages.test.js index.html` **场景失败数 0**（dash-prefs 6 条场景全绿）。
 - 零后端改动；发布方式同前：`scp` → 远端 sha256 比对 → 备份 `index.html.bak-kpi-back-to-dash-1121` → 替换 → `dsh-console` 不重启（前端刷新即生效）。
 
-## 2026-11-21 [gpu-kpi-single-1121] GPU 概览页再把「内存」并进同一张卡——传感器类 KPI 全放一堆（页面 r65）
+### 2026-11-21 [gpu-kpi-single-1121] GPU 概览页再把「内存」并进同一张卡——传感器类 KPI 全放一堆（页面 r65）
 - 需求：① 用户问「红框里的内容跑哪儿去了」（答：整体搬到了新增的「GPU 概览」标签，仪表盘该位置留注释）；② 传感器监控的内容可以放一堆 —— 于是把上次留下的**内存卡也并进同一张卡**，本页只剩一张卡。
 - **形态**：一张 `kpi-card` 里四个等分分区 `显存 / GPU 利用率·CPU / 显卡功耗·温度 / 内存`，分区之间竖线分隔；卡内分区共用外框（各自不再带圆角/边框，内边距由 `.kpi-sec` 给）。
 - **一个 id 都没改**：四个分区沿用原卡片 id（`dashKpiGpuMem` / `dashKpiUtil` / `dashKpiPowerTemp` / `dashKpiMem`），内部所有数值与徽章 id 全部保留——`refreshDashboard` 等写入方按 id 取值，取数、500ms/2s 轮询、看门狗、导出链路**零改动**；本页零新增接口零新增定时器。
@@ -98,7 +117,7 @@
 - 回归：`node tests/pages.test.js index.html` **场景失败数 0**（dash-prefs 6 条场景全绿，含「KPI 全隐 → `dashKpiRow` 收起」「全部隐藏 → 兜底条与入口不自锁」）。
 - 发布（已上线 .127）：`scp` 到 `/tmp` → 远端 sha256 比对 → 备份 `index.html.bak-gpu-kpi-single-1121` → 替换 → `dsh-console` **MainPID 1696 未变**（前端改动刷新即生效，按 docs/PATCHES.md 口径不重启）；线上实取 832KB 级别页面、`PAGE_VERSION=20261121-r65`，浏览器实测「GPU 概览」四区渲染正常（显存 `316.5/320 GB`、功耗 `183 W`、内存 `84%`）。
 
-## 2026-11-21 [gpu-kpi-merge-1121] GPU 概览页三张 KPI 卡合并成一张卡（页面 r64）
+### 2026-11-21 [gpu-kpi-merge-1121] GPU 概览页三张 KPI 卡合并成一张卡（页面 r64）
 - 需求：把显存 / GPU 利用率·CPU / 显卡功耗·温度 这三张红框卡做成**一张**卡（内存卡仍独立）。
 - **做法**：三块内容原样搬进同一个 `.kpi-card`（`dashKpiTriCard`），成为卡内三等分的分区 `.kpi-sec`，分区之间一条竖分隔线；外层卡去掉内边距（否则分隔线会与外框内边距叠出双层留白），内边距改由分区给。内存卡保持独立卡片。
 - **一个 id 都没改**：三个分区沿用原卡片 id（`dashKpiGpuMem` / `dashKpiUtil` / `dashKpiPowerTemp`），内部所有数值与徽章 id（`gpuMemory` / `gpuMemoryBar` / `gpuUtil` / `gpuPower` / `gpuTemperature` / `gpuDetail` / `powerTempDetail` / `memUtil` …）全部保留——`refreshDashboard` 等写入方按 id 取值，**取数、500ms/2s 轮询、看门狗、导出链路零改动**。
@@ -109,7 +128,7 @@
 - 回归：`node tests/pages.test.js index.html` **场景失败数 0**（dash-prefs 的 6 条场景全绿，含「KPI 全隐 → `dashKpiRow` 收起」「全部隐藏 → 兜底条与入口不自锁」，注册表 id 命中检查未报 `miss`）。
 - 零后端改动、无需重启控制台：`index.html` 每请求读盘，刷新即生效（`PAGE_VERSION=20261121-r64`）。
 
-## 2026-11-21 [gpu-overview-1121] 仪表盘顶部四张 KPI 卡独立成「GPU 概览」标签（页面 r63）
+### 2026-11-21 [gpu-overview-1121] 仪表盘顶部四张 KPI 卡独立成「GPU 概览」标签（页面 r63）
 - 需求：把仪表盘顶部红框那四张 KPI 卡（GPU 显存 / GPU 利用率·CPU / 显卡功耗·温度 / 内存）做成一个标签。
 - **做法（纯前端搬移，不动数据链）**：导航在「仪表盘」右侧新增标签「GPU 概览」（`data-tab="gpuoverview"`），四张卡连同逐卡徽章（GPU0/1/2/3 的 `7% · 52.3/80GB`、`47W · 26°C / 显存 41°C`）DOM **原样**迁进 `#tab-gpuoverview`，**元素 id 一个没改**。
 - **为什么取数/轮询零改动**：所有写入方都是按 id 取值（`refreshDashboard`/`_doRefreshDashboard`、`renderEnergyCard`、`updateHdrFromGpu` …），而 `startDashboardTimers()` 无条件启动、不判当前激活标签——所以切到本页**不额外发任何请求**，数值是同一份（stats 500ms / gpu_info 2s），切回仪表盘也连续。本页零新增接口、零新增定时器、零后端改动。
@@ -121,7 +140,7 @@
 - 回归：`node tests/pages.test.js index.html` **场景失败数 0**（含 dash-prefs 全部 6 条场景：未配置全显示 / 单区块隐藏 / KPI 四张全隐→`dashKpiRow` 收掉 / Token+能耗同隐→整行收掉 / 全部隐藏→兜底条出现且入口不被藏 / 脏配置过滤），dash-prefs 的注册表 id 命中检查未报 `miss`（说明四张卡仍在 DOM 里、只是换了页签）。
 - 零后端改动、无需重启控制台：`index.html` 每请求读盘，浏览器刷新即生效（`PAGE_VERSION=20261121-r63`）。
 
-## 2026-11-17 [prefill-total-row-1117] 并发请求卡「预填充中」的 token 总数改成按各自请求算（进度条不再失准，页面 r62）
+### 2026-11-17 [prefill-total-row-1117] 并发请求卡「预填充中」的 token 总数改成按各自请求算（进度条不再失准，页面 r62）
 - 现象（用户报）：并发请求卡里每条「预填充中」行显示的 `已算 / 总数 tok 待算`，总数**都一样**且随上一批请求完成而变；进度条于是"不正常"——短请求一进来就 100%，长请求永远走不到头，谁也看不出这一行到底还要算多少。
 - **根因**：vLLM 路径的总量取的是「上一批 prefill 的平均值」（`rt.lastPrefillUncached || avgUncachedTokens`），不是这一条请求自己的 prompt。并发时各请求 prompt 长短相差几十倍（实测线上 156k–312k token 混跑），同一个平均总量对每一行都是错的。SGLang 路径虽用 `e.promptTokens`，但 ① 字符估算系数一律 0.9 tok/字符（英文/代码 prompt 高估 ≈3.6×）；② 只认 `messages` 字段，`/v1/completions`（`prompt`）、`/v1/responses`（`input`）与 `tools` 定义一律估出 0 → 总量 0 → 前端连进度条带「tok 待算」都不显示；③ 并发时每请求日志 `#cached-token` 真值配不上组，回落"全局命中率 × prompt"，对 0 命中的新请求是错的。
 - **口径统一到一个入口 `resolvePrefillTotalUncached()`（vLLM / SGLang 两条路径共用）**：总量 = 本请求 prompt − 命中估算。① 有本请求 prompt（代理 tee 在转发时捕获的 body）→ 用它，**绝不拿批次平均值冒充**；② 命中扣减优先本请求真值（引擎每请求记录 / 日志 `#cached-token`），无真值按「近 1h 逐请求命中率中位数」近似（前端标「估」）；③ 直连后端（不经 8889、没有 tee 条目）才回落聚合平均值，并**冻结首见值**（分母不再随批次完成跳动）；④ 有 prompt 时总量至少 1（全命中也不给 0，避免前端 0/0 整条进度条消失）。
@@ -139,7 +158,7 @@
 - **上线验证（真实引擎 + 真实代理链）**：① `/tokenize` 在这台引擎可用且免鉴权（`{"count": N}`）；② 并发三发（367 / 2551 / 9271 token）：三行总量分别为 **11 / 72 / 263**（各自 prompt × (1−中位命中率)，互不相同；旧口径三行同一个批次平均值），`prefill_prompt_tokens` 与引擎 tokenize 真值逐个相等（367 / 2551 / 9271）；③ 直连流量仍标 `agg` 并冻结；④ decode 行冻结为 `N / N` 不再归零；⑤ 近 1h 中位命中率实测 0.997（p10 0.973 / p90 0.9992），典型 240k prompt 的待算量 ≈ 700，与引擎 `prompt_tokens_by_source` 的未缓存增量同量级；⑥ 门控生效：小 prompt（1589 token）行走 `row`+`exact=true`（与回包 usage 逐字相同），大 prompt（39629 token）行走 `row`+`exact=false`（字符估算 ≈52802，不调 /tokenize），同一 prompt 再发一次后引擎回包 usage 把该行补成 `exact=true / 39629`；⑦ 两条内容不同的大 prompt 连发，第二行 prompt 为 27570（本请求估算），未串到第一条的 35193 —— 行↔请求归属未因新增 prompt 字段而错位。
 - 回滚：`server.js.bak-prefill-total-1117`（首版）+ `index.html.bak-prefill-total-1117`（首版）；无配置文件、无落盘数据、无新增接口、无新增依赖（只多一次引擎 `/tokenize` 调用，tokenize 本身是毫秒级）。
 
-## 2026-11-16 [pd-gpuw-1116] 预填充/输出走势图新增 3/10/30/60 分钟窗口 + GPU 总功耗曲线（页面 r61）
+### 2026-11-16 [pd-gpuw-1116] 预填充/输出走势图新增 3/10/30/60 分钟窗口 + GPU 总功耗曲线（页面 r61）
 - 需求：仪表盘「预填充 → 输出 token 走势」① 增加 3 / 10 / 30 / 60 分钟显示长度；② 增加一条 GPU 总功耗曲线。
 - **窗口切换**：`PD_WINS` 四个档位（与两张 GPU 曲线卡同一套按钮样式与交互），存 `localStorage.dsh_pd_win`，**缺省 3 分钟 = 改造前的行为**（存量使用者无感）；X 轴刻度步长随窗口 30s / 120s / 300s / 600s（固定 30s 的话 1 小时窗口会塞 120 个标签糊成一团）。
 - **服务端裁剪（顺带的性能修复）**：`/v1/internal/pd-series` 新增 `?win=`（钳 30–7200s，窗口外多带 10s 让首点落在左沿）。此前每次把 2 小时 **7200 点整包**发给 500ms 轮询（约 180KB/次 ≈ 360KB/s，白耗浏览器与服务端）；选 3 分钟窗口后只发 180 点，**响应量降一个数量级**。
@@ -154,7 +173,7 @@
 - 上线验证：`PAGE_VERSION=20261116-r61`；`/v1/internal/pd-series?win=180` 返回 `{now_s, points, power, wall_w, win_s}`，4 张卡总功耗实测 ≈ **908 W**（`n:4`、`wall_w=1200` = 4×300W），`win=3600` 同样正常；**响应体 996 字节**（改造前 7200 点整包 ~180KB）；真实浏览器实测：默认 3 分钟 → 绿线与右轴第二列 W 刻度（0W/306W/612W/918W/1.2kW）同屏、墙线角标「全卡功耗墙 1200 W」在数据达墙 50% 以上时上图；点「10 分钟」→ 副标题与取数窗口同步、时间刻度变 120s 一格且不糊；取消「总功耗」→ 绿线/绿轴/绿图例一起消失、蓝橙两线不变，再勾回立即恢复。
 - 回滚：`server.js.bak-pd-gpuw-1116` + `index.html.bak-pd-gpuw-1116`；无配置文件、无落盘数据。
 
-## 2026-11-16 [gpu-tokcurve-1116] GPU 温度 / 功耗曲线新增「token 生成吞吐」叠加橙线（页面 r60）
+### 2026-11-16 [gpu-tokcurve-1116] GPU 温度 / 功耗曲线新增「token 生成吞吐」叠加橙线（页面 r60）
 - 需求：在「GPU 温度曲线」「GPU 功耗曲线」两张卡里加一条生成吞吐曲线——此前只能两张卡来回切、靠时间轴脑补「温度/功耗爬到哪儿时产出是多少」。
 - **零新增采样**：数据源直接复用仪表盘 PD 动态图已在用的 `global.__pdSeries` 逐秒桶（ticker 每秒把各端口 `lastSecond.tokens` 累加进该秒桶，见 `samplePortMetrics` 尾部），后端随 `gpu-temp` / `gpu-power` 载荷下发成 `tokg` 子序列（`points[].v` = 该秒全部实例生成 token 数 ≈ tok/s；统计在**原始逐秒桶**上算、抽稀到 ≤300 点，与温度/功耗主序列同一套手法）。因此零新增 nvidia-smi、零新增引擎请求，且与 PD 图**同源同色**（`#fb923c`），不会出现「同一个吞吐两处数字打架」。
 - **前端两卡共用一个 `drawGpuTokOverlay`**（不各写一份，免得口径漂移）：右轴独立缩放（0 起、**p95 稳健刻度**——窗口内一次突发尖峰不该把常态曲线压扁，超刻度值钳在顶端，与 PD 图双轴同一条理由）；橙线画在网格/阈值线之后、逐卡序列之前（它是背景参照，不盖主曲线，也顺带让「最后 N 组 stroke = 逐卡序列」的既有绘制断言口径不变）；开关存 `localStorage.dsh_gpu_temp_tok` / `dsh_gpu_pow_tok`（**缺省开**，需求就是加这条线）；图例给 现值/峰（含时刻）/均，卡内 meta 写明口径，卡片标题副行也标出橙线。
@@ -167,7 +186,14 @@
 - 上线验证：`PAGE_VERSION=20261116-r60`；`/v1/internal/gpu-temp?win=300` 与 `gpu-power` 均带 `tokg`（`src=pd-series.gen`、`sample_s=1`，实测峰值 590 tok/s，末 6 桶 203→262→268→590→261→311）；控制台重启后 **引擎 pid 3868301 未变**（`KillMode=process` 生效，`VLLM::Worker` 5 个进程仍在）；真实浏览器打开 `192.168.1.127:8889` → 硬件监视页四张卡（GPU0–3）温度/功耗曲线上均出现橙线与右轴 tok/s，勾选框默认已勾，取消勾选即刻消失。
 - 回滚：纯新增前端叠加层 + `tokg` 载荷字段 + ticker 新鲜度判据；不需要清配置文件或落盘数据。
 
-## 2026-11-13 [dash-prefs-1113] 仪表盘新增「显示设置」配置项（哪些信息可显示 / 隐藏，页面 r59）
+### 2026-11-16 [bench-auth-1116] 受管容器实例 :8000 的基准测试补 API Key
+
+- 容器引擎的 `/v1/models` 与基准请求需要 `Authorization`，此前 bench 对受管实例裸发请求恒 401；改为统一走服务端密钥发现链（cmdline `--api-key` → `/proc/<pid>/environ` → `docker inspect`），密钥不出服务端。
+- 验证：容器实例上单流/并发压测恢复正常出数，页面与 `bench-results/` 落盘一致。
+
+---
+
+### 2026-11-13 [dash-prefs-1113] 仪表盘新增「显示设置」配置项（哪些信息可显示 / 隐藏，页面 r59）
 - 需求：仪表盘上再增加一个配置项，配置哪些信息可以显示、哪些隐藏。落在页头「⚙ 显示设置」，弹窗按 **4 组共 22 项**勾选：页头与操作（总功耗 / 数据截至）、KPI 卡（GPU 显存 / GPU 利用率·CPU / 显卡功耗·温度 / 内存，逐张可控）、主要区块（Token 吞吐 / 能耗·电费 / PD 走势图 / 费用统计 / 性能指标格 / GPU 排队·处理 / 并发请求+最近完成请求 / 系统详情）、指标格内单项（TTFT / TPOT / pp TPS / tg TPS / MTP 命中率 / KV Cache / 二级缓存·CPU / 已缓存 token）。
 - **口径与 10-16 的 tab-prefs 一致，不另起一套机制**：单一注册表 `DASH_BLOCKS` + `DASH_METRIC_ITEMS` 是全量真值——配置项、id、分组、默认值只写这一处，弹窗渲染、应用、角标统计全部由它派生（增删区块只改注册表，不留散落 if 分支）。存 `localStorage.dashHiddenBlocks`（存「被隐藏的 key」），**仅本浏览器生效、零后端改动、零重启**，`index.html` 每请求读盘即生效。
 - **默认行为零漂移**：未配置 = 全部显示，与改造前逐像素一致，存量使用者无感知；实测 22 项元素全部命中、`display` 均非 none。
@@ -179,7 +205,15 @@
 - 同批修 `tests/pages.test.js` 两处**假绿形态**：① `assert` 抛错此前会打断整轮测试且退出码仍为 0；② 单场景执行抛错同样静默终止（表现为「只跑了几条就没了，却显示全绿」）。现统一收进 `runtimeErrors` 显式变红——与 1103 那条 `esc()` 假绿同源，属测试基建缺陷。真实浏览器验证走 CDP（Node 22 自带 WebSocket，无需装 puppeteer）：弹窗 22 项 4 组、勾选切换、刷新后配置持久、恢复默认回原样、全部隐藏兜底条与恢复入口均实测通过。
 - 回滚：`index.html.bak-dashprefs-1113`（纯前端新增，无配置文件与落盘数据需清理；`localStorage.dashHiddenBlocks` 可在弹窗点「恢复默认」清空）。
 
-## 2026-11-03 [qs-dflash-1103] 固化当前 vLLM 实跑参数为快启默认档 + 打通 DFlash 下发链（已上线 .127）
+### 2026-11-10 ~ 11-11 容器引擎可观测性（[model-detail-1110] / [docker-crash-1111]）
+
+- **模型详情卡**：新增只读 `GET /v1/internal/model-detail` + `model-detail.js`（5s 缓存）——引擎版本、容器 ID 与镜像启动时刻、GPU、TP×PP、模型文件字节分片、ctxLen 及其来源、`config.json` 的 architectures / text_config / MoE / RoPE / vision / engram，量化位宽取 `quantization_config.exl3_export.{avg_bits,head_bits,mtp_bits}`（不拿目录名 2.9bpw 充数）。容器内模型路径 `/models/...` 宿主不可读，按 `docker inspect mounts` 最长前缀映射回宿主再读；`/v1/models` 与 `/version` 需 `Authorization: Bearer`，裸发恒 401 会让卡片全空——密钥发现链为准，缺失一律 null 显示 `--`。
+- **崩溃记录可定位**：容器重建（`./start.sh restart` = docker stop + docker run，CreatedAt 变化）被识别为中性事件 `CONTAINER_REBUILD` 而非崩溃；日志来源补 `docker logs --timestamps`（容器时区 UTC，行首 RFC3339 用 `Date.parse` 解析，旧实现按宿主机本地时区会差 8 小时导致根因恒 UNKNOWN）；`docker restart` 不改 CreatedAt，故崩溃后自动重启不误判。
+- 验证：`tests/crash-docker.test.cjs` 9/9、`tests/crash-analyze.test.cjs` 4/4（含 UTC 时间戳用例与旧本地解析复现原 bug 的对照）。
+
+---
+
+### 2026-11-03 [qs-dflash-1103] 固化当前 vLLM 实跑参数为快启默认档 + 打通 DFlash 下发链（已上线 .127）
 - 把 11-03 18:21:31 在跑的 18420 实例（pid 1114856，官方 vLLM 0.31 新栈）逐键固化为 flashnext 卡新默认档 `w4a16-pp2-1m-dflash7-b1680`：**W4A16-AutoRound 的 1M YaRN×4 副本 · TP1×PP2 · block-size 1680 · DFlash 外部草稿×7 · SimpleCPU 二级缓存 96GiB · PLE BF16 锁页 · 思考 xhigh · 采样落 inner 缺省（t1/p0.95/k20/minp0/pp0/rp1）**。
 - **不覆盖历史**：四条旧档位（w8a8 PP3 1M/512K/750K、11-02 的 w4a16-pp2-1m-mtp4-bf16pin-gpu01）params 逐字段原样保留、全部留在下拉，只把 `standard` 默认标记从 11-02 档移到新档（旧档名尾标〔…·旧默认〕）；uncensored 卡零改动。校验＝逐档 diff 旧 params 全等 + 新组单测「固化历史不覆盖」锁住。
 - **必修前提（`[spec-dflash-1103]`，server.js）**：`scriptModelLaunchPlan()` 的 dflash 分支此前与 DSpark 合并成一句"无草稿 ckpt，已按无投机启动"的警告，但**从不设 `env.FN_SPEC`** → inner 落到自己的缺省 `{"method":"mtp","num_speculative_tokens":4}`，弹窗/快启选 DFlash2 **静默变 MTP4 且警告文案与真值相反**——是 09-26「脚本化模型参数三跳」铁律的第三跳断点（前两跳已通，最后一跳没人接）。现按实跑键序真下发 `{"method":"dflash","model":<草稿>,"num_speculative_tokens":<N>}`（草稿优先级 预设 `specDraftModel` > 注册表 `sm.dflashDraftModel` > Flash-Next 内置草稿；步数钳 1~8 同前端口径），并给正面提示而非"未启用"。DSpark 分支保留警告但改为显式 `FN_SPEC=none`，让文案成为真值。MTP 分支次序与语义零改动（`mtp=1` 仍优先）。
@@ -192,7 +226,7 @@
 - ⚠️ 运维提醒：本档依赖新版 server.js 的 dflash 下发；若回滚 server.js 而留着新档，点它会静默落回 MTP4（回滚必须两件一起）。看门狗 `fnx-18420-watchdog.service` 当前 inactive，且其自愈路径历史上会剥档（10-11 条），崩溃自愈后需按本档手工或控制台重起。
 - 回滚：`deploy/server.js.bak-dflash-1103-184715`（回滚须与下件同时）+ `deploy/quickstart-presets.json.bak-cur-1103-184715`。
 
-## 2026-11-03 [gpu-temp 1103] GPU 温度曲线（显存 / 核心）（已上线 .127，页面 r53）
+### 2026-11-03 [gpu-temp 1103] GPU 温度曲线（显存 / 核心）（已上线 .127，页面 r53）
 - 硬件监视页新增「GPU 温度曲线」卡：**主曲线=显存温度**（`temperature.memory`，逐卡一色粗实线 + 线尾打点），对照曲线=核心温度（同色细虚线，可开关），窗口 3/10/30/60 分钟。选显存作主值是因为 GDDR 热点比核心更早出损伤（与 10-09 高温关机守护取 `max(核心,显存)` 同源口径）。
 - 后端 `[gpu-temp 1103]`：GPU 采样器 `sampleGpuStats` 同拍落一条逐秒温度历史（`global.__gpuTempHistory`，环形保留 3600 点=1 小时），**零新增 nvidia-smi**（复用 09-20 铁律放弃式熔断通道的既有采样）；新只读接口 `GET /v1/internal/gpu-temp?win=`（窗口钳 30–3600s，桶均值抽稀到 ≤300 点，1 小时窗口响应仍只 ~7KB）。
 - **两条诚实性口径**：
@@ -207,7 +241,7 @@
 - 同批按「线上为基线」把 11-02 线上独有的 `cuda-devs-1102`（快启预设可固定卡序 `FN_CUDA_VISIBLE_DEVICES`）补入库（分叉清零）。
 - 回滚：`deploy/{server.js,index.html}.bak-gputemp-1103-1438`（纯新增功能，无配置文件与落盘数据需清理）。
 
-## 2026-10-29 [gpu-uptime-inforom 1029] 通电时间主值切换出厂真值口径（已上线 .127，页面 r52）
+### 2026-10-29 [gpu-uptime-inforom 1029] 通电时间主值切换出厂真值口径（已上线 .127，页面 r52）
 - **纠错**：首版（r50/r51）误判"硬件不提供出厂累计通电时间"。用户提示"之前能精确查到每张显卡通电时间"，翻查 08-21 历史会话转录（`~/.dsh/sessions/**/session.jsonl.zstd` 用 python zstandard 解压检索）实锤——出厂真值一直可读：`nvidia-smi --query-gpu=bbx.time_run`（= `-q` 的 `Inforom Time Data → Time Run`，NVML `nvmlDeviceGetBBXTimeData`），是存于显卡 INFOROM 的终身通电计数器，断电不丢、逐卡独立、驱动 610.43.03 实测支持。
 - **漏检根因（教训）**：首版用 `grep -iE 'hours|uptime|lifetime|power.on'` 检索 nvidia-smi 输出，而该字段名是 **"Time Run"**（`bbx.time_run`），一个关键词都没命中，于是错误地下了"硬件不提供"的结论。查字段存在性必须多名字变体 + 通读 `-q` 全文 + 翻历史会话，不能只信一轮关键词检索。
 - 逐卡主值改为 INFOROM 出厂真值（power_on_basis=inforom）；wtmp∪journal 系统开机区间口径降为"系统口径对账"列，并显示 **出厂真值 − 系统口径 = 该卡来本机之前的通电时间**（>1 天才显示）。驱动不支持 bbx.time_run 时主值自动回落系统口径并标黄"系统口径"，绝不以缺省值冒充。
@@ -216,7 +250,7 @@
 - 回归：unit 48/0（+2：upParseTimeRun 正常解析含带单位列、N/A/0/垃圾行不冒充）；pages 22 场景 0 失败（真实载荷场景断言升级为出厂真值徽标 + 系统口径对账"之前 N 天"）；fixture 重抓线上真实帧（含 time_run_sec/system_power_on_sec/power_on_basis）。
 - 卡内脚注固化勘误说明。回滚：deploy/{server.js,index.html}.bak-gpuuptime-1029-1743。
 
-## 2026-10-29 [gpu-uptime-live 1029] 通电时间精度修复（已上线 .127，页面 r51）
+### 2026-10-29 [gpu-uptime-live 1029] 通电时间精度修复（已上线 .127，页面 r51）
 - 用户实锤"时间没对，日期没准确，需要精确的时间"，三处根因一次修完：
 - ① **实时尾段**：区间表 10min 一采，当前开机区间 end 钉在采样时刻——整机累计通电两次采样间冻结（最长 10min 偏差、越看越旧），"本次开机"因 `now-e<90s` 判据在每次重采 90 秒后直接显示 --。后端区间帧加 live_tail 标记，uptimeStatus 读取时把尾段延到 now（纯函数 upLiveIv 便于单测），逐秒实时。
 - ② **本次开机起点精确化**：wtmp/journal 的 boot 记录是启动过程中写入的（比真实内核启动晚数秒，与 `uptime -s` 对照即见偏差）——改用 /proc/uptime 反推内核启动时刻（procfs 读取微秒级，同步可接受；macOS 开发机无 /proc 如实回落），线上验证 current_boot_since=16:22:10.4 ≡ uptime -s 16:22:10。
@@ -225,7 +259,7 @@
 - 回归：unit 46/0（+3 upLiveIv 三态：延尾/起点提前/非 live 原样）；pages 22 场景 0 失败（真实载荷场景断言升级：年份秒级时间戳、累计停机对账、本次开机非 --、秒精度时长；fixture 重抓线上真实帧）；线上 35s 双采样增量=35s 实锤实时累计。
 - 回滚：deploy/{server.js,index.html}.bak-gpuuptime-1029-1743（同 r50）。
 
-## 2026-10-29 [gpu-uptime 1029] GPU 累计通电时间（已上线 .127，页面 r50）
+### 2026-10-29 [gpu-uptime 1029] GPU 累计通电时间（已上线 .127，页面 r50）
 - 硬件监视页新增「GPU 累计通电时间」卡：整机累计通电时长、追溯起点、开机次数、本次开机已通时长，逐卡（GPU0/1/2）按 UUID 列出累计通电（天/时分双口径）、首见口径与在场状态。
 - **口径铁律**：NVIDIA CMP/消费级卡的驱动与 NVML **不提供"出厂至今累计通电时间"**（10-29 实测 `nvidia-smi -q` 全文与 `--help-query-gpu` 均无该字段；ECC aggregate 是唯一 lifetime 计数但无时间轴），卡内如实标注，绝不让估算值冒充出厂真值。
 - 可追溯口径 = **wtmp ∪ journal 开机区间并集**：`last -x -F reboot`（干净配对 end=关机时刻，still running 延到 now）∪ `journalctl --list-boots`（当前 boot 延到 now），60s 容差合并去重叠；逐卡 = 区间 ∩ [UUID 首见, now]，首见持久化 gpu-uptime.json（模块首跑在场的卡按追溯起点计=coverage，此后新 UUID 按实测计=observed——换卡新卡从换卡时刻起算，旧卡保留历史标「已离场」）。
@@ -236,7 +270,7 @@
 - 线上验证：追溯起点 09-19 07:32（=wtmp begins）、整机通电 33.7 天（40.4 天窗口扣 ~6.8 天停机，与夜间关机/重启风暴实况吻合）、boots 218、本次开机 16:22 与 uptime -s 一致、三卡在场 coverage；重启 dsh-console 引擎 pid 不变（引擎属 fnx-18420-watchdog cgroup）。
 - 回滚：deploy/{server.js,index.html}.bak-gpuuptime-1029-1743 + 删 deploy/gpu-uptime.json。
 
-## 2026-10-27 [client-ips 1027] 调用方 IP 与归属地（已上线 .127，页面 r49）
+### 2026-10-27 [client-ips 1027] 调用方 IP 与归属地（已上线 .127，页面 r49）
 - 新标签「调用方 IP」：显示谁在调用模型 API——IP、网络类型（内网/回环/公网）、归属地（国家/省市/运营商）、模型调用数、探活数、最近活跃时间、来源（直连引擎/经控制台代理），行展开看路径明细与状态码分布。
 - 数据源两路合并：①引擎访问日志增量 tail（uvicorn 行，覆盖直连引擎端口的全部调用方；日志行无逐行时间戳，lastSeen=控制台观测时刻 ±3s；首次运行从日志尾 ≤4MB 回填计数标「历史」；日志文件跟随 getVllmLogSource argv/fd 判据链并缓存 30s，fallback/docker/tty 来源不解析防陈年日志冒充）②控制台 /v1 代理入口记真实客户端 IP（引擎侧只见 127.0.0.1；代理生成请求 pending 对账去重不双计）。
 - 归属地：回环/私网/CGNAT/链路本地走本地规则不外查；公网 IPv4 走 ip-api.com 中文批量解析（≤50/批、7 天缓存、失败退避 10 分钟）；IPv6 公网如实标「免费库不解析」。
@@ -246,12 +280,14 @@
 - 上线当日实锤修复：`POST /v1/messages/count_tokens`（控制台为 SGLang 预填充进度自发引擎的辅助计数调用）原被 `/v1/messages` 前缀误归 model 类，会**劫持代理 pending 对账**（count_tokens 先落日志消耗掉 pending，真实 chat 回环行漏跳 → 127.0.0.1 虚增模型调用）；已单列归 other。回归=受控实验「一次代理请求：127 model 不涨、真实客户端 IP +1、pending 归零」。
 - 回滚：deploy/{server.js,index.html}.bak-cip-1027-<ts> + 删 static/client-ips.html。
 
-## 2026-10-25 [gpu-powerlog 1025] GPU 高功耗记录（已上线 .127，页面 r48）
+### 2026-10-25 [gpu-powerlog 1025] GPU 高功耗记录（已上线 .127，页面 r48）
 - 硬件监视页新卡：任一张 GPU 功耗 ≥ 阈值（默认 300W 可配）即记越阈快照——各单卡功耗 / GPU 合计 / 当时整机估算总功耗（与能耗页同口径，采样未就绪记 -- 不冒充 0）/ 利用率 / 温度 / SM 频率。
 - 判定复用 1s GPU 采样帧（零新增 nvidia-smi 压力，盲态 >15s 不判定）；同卡去抖 minIntervalSec（默认 5s）防洪泛；落盘 gpu-power-log.jsonl（重启不丢，环形 maxRecords 摊还截尾）；配置 gpu-powerlog.json mtime 热加载、缺省启用。
 - API：GET /v1/internal/power-log（状态+最近 120 条），POST .../cmd {save|clear}（口令拦截同规）。
 - 部署 = 线上基线 + 本模块（diff 审清：线上含 10-22 OOM 加固、本地 kvoff-simple-metric 段仍未上线未混提）；回滚 deploy/{server.js,index.html}.bak-powerlog-1025-<ts>。
 - 线上实测：60W 降阈造测即出真实快照（GPU0 130W/GPU1 180W/GPU2 39W、GPU 合计 349.6W、整机 503.7W），复原 300W 后保留。
+
+---
 
 本文件记录对外发布的版本变更。版本号遵循语义化版本，标签形如 `v1.0.0`。
 

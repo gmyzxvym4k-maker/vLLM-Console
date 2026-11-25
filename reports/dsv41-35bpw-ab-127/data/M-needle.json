@@ -1,0 +1,184 @@
+{
+ "tag": "M-mix3bpw",
+ "model": "DeepSeek-V4.1-Flash",
+ "started": "2026-11-22T11:27:56+0800",
+ "trials": [
+  {
+   "answer": "QX-7731-BRAVO",
+   "secs": 4.86,
+   "prompt_tokens": 30883,
+   "completion_tokens": 8,
+   "chars": 48000,
+   "code": "QX-7731-BRAVO",
+   "trial": 0,
+   "hit": true
+  },
+  {
+   "answer": "MR-2048-DELTA",
+   "secs": 2.56,
+   "prompt_tokens": 30882,
+   "completion_tokens": 8,
+   "chars": 48000,
+   "code": "MR-2048-DELTA",
+   "trial": 1,
+   "hit": true
+  },
+  {
+   "answer": "ZK-5519-ECHO",
+   "secs": 2.58,
+   "prompt_tokens": 30883,
+   "completion_tokens": 8,
+   "chars": 48000,
+   "code": "ZK-5519-ECHO",
+   "trial": 2,
+   "hit": true
+  },
+  {
+   "answer": "TW-8830-FOX",
+   "secs": 2.56,
+   "prompt_tokens": 30881,
+   "completion_tokens": 7,
+   "chars": 48000,
+   "code": "TW-8830-FOX",
+   "trial": 3,
+   "hit": true
+  },
+  {
+   "answer": "HN-1174-GOLF",
+   "secs": 2.58,
+   "prompt_tokens": 30882,
+   "completion_tokens": 8,
+   "chars": 48000,
+   "code": "HN-1174-GOLF",
+   "trial": 4,
+   "hit": true
+  },
+  {
+   "answer": "QX-7731-BRAVO",
+   "secs": 13.31,
+   "prompt_tokens": 92533,
+   "completion_tokens": 8,
+   "chars": 144000,
+   "code": "QX-7731-BRAVO",
+   "trial": 0,
+   "hit": true
+  },
+  {
+   "answer": "MR-2048-DELTA",
+   "secs": 8.57,
+   "prompt_tokens": 92532,
+   "completion_tokens": 8,
+   "chars": 144000,
+   "code": "MR-2048-DELTA",
+   "trial": 1,
+   "hit": true
+  },
+  {
+   "answer": "ZK-5519-ECHO",
+   "secs": 8.52,
+   "prompt_tokens": 92533,
+   "completion_tokens": 8,
+   "chars": 144000,
+   "code": "ZK-5519-ECHO",
+   "trial": 2,
+   "hit": true
+  },
+  {
+   "answer": "TW-8830-FOX",
+   "secs": 8.54,
+   "prompt_tokens": 92531,
+   "completion_tokens": 7,
+   "chars": 144000,
+   "code": "TW-8830-FOX",
+   "trial": 3,
+   "hit": true
+  },
+  {
+   "answer": "HN-1174-GOLF",
+   "secs": 8.59,
+   "prompt_tokens": 92532,
+   "completion_tokens": 8,
+   "chars": 144000,
+   "code": "HN-1174-GOLF",
+   "trial": 4,
+   "hit": true
+  },
+  {
+   "answer": "QX-7731-BRAVO",
+   "secs": 29.71,
+   "prompt_tokens": 192717,
+   "completion_tokens": 8,
+   "chars": 300000,
+   "code": "QX-7731-BRAVO",
+   "trial": 0,
+   "hit": true
+  },
+  {
+   "answer": "MR-2048-DELTA",
+   "secs": 21.01,
+   "prompt_tokens": 192716,
+   "completion_tokens": 8,
+   "chars": 300000,
+   "code": "MR-2048-DELTA",
+   "trial": 1,
+   "hit": true
+  },
+  {
+   "answer": "ZK-5519-ECHO",
+   "secs": 20.96,
+   "prompt_tokens": 192717,
+   "completion_tokens": 8,
+   "chars": 300000,
+   "code": "ZK-5519-ECHO",
+   "trial": 2,
+   "hit": true
+  },
+  {
+   "answer": "TW-8830-FOX",
+   "secs": 20.99,
+   "prompt_tokens": 192715,
+   "completion_tokens": 7,
+   "chars": 300000,
+   "code": "TW-8830-FOX",
+   "trial": 3,
+   "hit": true
+  },
+  {
+   "answer": "HN-1174-GOLF",
+   "secs": 20.93,
+   "prompt_tokens": 192716,
+   "completion_tokens": 8,
+   "chars": 300000,
+   "code": "HN-1174-GOLF",
+   "trial": 4,
+   "hit": true
+  }
+ ],
+ "summary": {
+  "48000": {
+   "hits": 5,
+   "trials": 5,
+   "hits_single": 5,
+   "hits_decoy3": 0,
+   "median_secs": 2.58,
+   "prompt_tokens": 30881
+  },
+  "144000": {
+   "hits": 5,
+   "trials": 5,
+   "hits_single": 5,
+   "hits_decoy3": 0,
+   "median_secs": 8.57,
+   "prompt_tokens": 92531
+  },
+  "300000": {
+   "hits": 5,
+   "trials": 5,
+   "hits_single": 5,
+   "hits_decoy3": 0,
+   "median_secs": 20.99,
+   "prompt_tokens": 192715
+  }
+ },
+ "finished": "2026-11-22T11:30:52+0800"
+}

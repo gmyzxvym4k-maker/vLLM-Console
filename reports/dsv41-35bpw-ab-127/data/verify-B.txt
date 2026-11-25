@@ -1,0 +1,83 @@
+=== verify B  2026-11-22T09:23:24+08:00
+--- /health
+200
+--- /v1/models
+{"object":"list","data":[{"id":"DeepSeek-V4.1-Flash","object":"model","created":1795310605,"owned_by":"vllm","root":"/models/DeepSeek-V4.1-Flash-1017-hybrid-exl3-fp8","parent":null,"max_model_len":1048576,"permission":[{"id":"modelperm-8034ca7daeab1045","object":"model_permission","created":1795310605,"allow_create_engine":false,"allow_sampling":true,"allow_logprobs":true,"allow_search_indices":false,"allow_view":true,"allow_fine_tuning":false,"organization":"*","group":null,"is_blocking":false}]}]}
+--- container
+dsv41-flash Up 6 minutes dsv41-flash:1.0.2
+--max-model-len
+262144
+--gpu-memory-utilization
+0.95
+--max-num-seqs
+4
+--max-num-batched-tokens
+4096
+--
+--speculative-config
+{"method":"dspark","num_speculative_tokens":7,"adaptive_k":{"by_load":[7,5,5,5,5,5,5,5,1,2,3,4,5],"draft_by_load":true},"enable_adaptive_verification":false}
+--
+--tensor-parallel-size
+4
+--
+--max-model-len
+1048576
+--- serve.sh model path
+/opt/venv/bin/python3
+/opt/venv/bin/vllm
+serve
+--- hybrid dir
+总用量 14652
+drwxrwxr-x 2 ll ll     4096 11月 22 09:15 .
+drwxrwxr-x 6 ll ll     4096 11月 22 00:02 ..
+-rw-r--r-- 1 ll ll     9901 11月 22 09:15 config.json
+-rw-r--r-- 1 ll ll     8900 11月 22 09:15 hybrid-build.json
+-rw-r--r-- 1 ll ll     6228 11月 22 09:15 quantization_config.json
+lrwxrwxrwx 1 ll ll       66 11月 22 09:15 tokenizer_config.json -> /models/DeepSeek-V4.1-Flash-1017-EXL3-3.5bpw/tokenizer_config.json
+lrwxrwxrwx 1 ll ll       59 11月 22 09:15 tokenizer.json -> /models/DeepSeek-V4.1-Flash-1017-EXL3-3.5bpw/tokenizer.json
+hybrid index total_size 242.37 GiB, tensors 190545
+--- gpu
+0, 76047 MiB, 81920 MiB, 31
+1, 75983 MiB, 81920 MiB, 31
+2, 76047 MiB, 81920 MiB, 31
+3, 75963 MiB, 81920 MiB, 33
+--- engine numbers (this start)
+[p2p] P2P enabled: content check passed; cached this boot; 0.537s; probe=image; build_s=0.001s; identity_s=0.528s
+entry.sh: [p2p] enabled=1
+[boot-check] delegated to start.sh after health
+(Worker_TP2 pid=400) INFO 11-22 01:22:23 [model_runner.py:435] Model loading took 63.47 GiB memory and 229.858363 seconds
+(Worker_TP3 pid=399) INFO 11-22 01:22:24 [model_runner.py:435] Model loading took 63.47 GiB memory and 230.187021 seconds
+(Worker_TP1 pid=402) INFO 11-22 01:22:24 [model_runner.py:435] Model loading took 63.47 GiB memory and 230.284598 seconds
+(Worker_TP0 pid=401) INFO 11-22 01:22:24 [model_runner.py:435] Model loading took 63.47 GiB memory and 230.282025 seconds
+(Worker_TP2 pid=400) INFO 11-22 01:22:48 [model_runner.py:1165] Graph capturing finished in 13 secs, took 1.04 GiB
+(Worker_TP1 pid=402) INFO 11-22 01:22:48 [model_runner.py:1165] Graph capturing finished in 13 secs, took 1.04 GiB
+(Worker_TP0 pid=401) INFO 11-22 01:22:48 [model_runner.py:1165] Graph capturing finished in 13 secs, took 1.04 GiB
+(Worker_TP3 pid=399) INFO 11-22 01:22:48 [model_runner.py:1165] Graph capturing finished in 13 secs, took 1.04 GiB
+(Worker_TP2 pid=400) INFO 11-22 01:22:49 [gpu_worker.py:790] CUDA graph memory profiling is enabled (default since v0.21.0). The current --gpu-memory-utilization=0.9500 is equivalent to --gpu-memory-utilization=0.9368 without CUDA graph memory profiling. To maintain the same effective KV cache size as before, increase --gpu-memory-utilization to 0.9632. To disable, set VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS=0.
+(Worker_TP1 pid=402) INFO 11-22 01:22:49 [gpu_worker.py:790] CUDA graph memory profiling is enabled (default since v0.21.0). The current --gpu-memory-utilization=0.9500 is equivalent to --gpu-memory-utilization=0.9368 without CUDA graph memory profiling. To maintain the same effective KV cache size as before, increase --gpu-memory-utilization to 0.9632. To disable, set VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS=0.
+(Worker_TP0 pid=401) INFO 11-22 01:22:49 [gpu_worker.py:775] Available KV cache memory: 7.68 GiB
+(Worker_TP0 pid=401) INFO 11-22 01:22:49 [gpu_worker.py:790] CUDA graph memory profiling is enabled (default since v0.21.0). The current --gpu-memory-utilization=0.9500 is equivalent to --gpu-memory-utilization=0.9368 without CUDA graph memory profiling. To maintain the same effective KV cache size as before, increase --gpu-memory-utilization to 0.9632. To disable, set VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS=0.
+(Worker_TP3 pid=399) INFO 11-22 01:22:49 [gpu_worker.py:790] CUDA graph memory profiling is enabled (default since v0.21.0). The current --gpu-memory-utilization=0.9500 is equivalent to --gpu-memory-utilization=0.9368 without CUDA graph memory profiling. To maintain the same effective KV cache size as before, increase --gpu-memory-utilization to 0.9632. To disable, set VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS=0.
+(EngineCore pid=269) INFO 11-22 01:22:49 [kv_cache_utils.py:1150] GPU KV cache size: 2,320,054 tokens, Maximum concurrency for 1,048,576 tokens per request: 2.21x
+(Worker_TP2 pid=400) INFO 11-22 01:23:08 [model_runner.py:1165] Graph capturing finished in 12 secs, took 0.65 GiB
+(Worker_TP2 pid=400) INFO 11-22 01:23:08 [gpu_worker.py:1069] Free memory on device (78.4/79.3 GiB) on startup. Desired GPU memory utilization is (0.95, 75.33 GiB). Actual usage is 64.33 GiB for consumed memory (weights + non-torch), 3.32 GiB for peak activation, and 0.65 GiB for CUDAGraph memory. Replace gpu_memory_utilization config with `--kv-cache-memory=7387873280` (6.88 GiB) to fit into requested memory, or `--kv-cache-memory=10683727872` (9.95 GiB) to fully utilize gpu memory. Current kv cache memory in use is 7.68 GiB.
+(Worker_TP3 pid=399) INFO 11-22 01:23:08 [model_runner.py:1165] Graph capturing finished in 12 secs, took 0.65 GiB
+(Worker_TP3 pid=399) INFO 11-22 01:23:08 [gpu_worker.py:1069] Free memory on device (78.48/79.3 GiB) on startup. Desired GPU memory utilization is (0.95, 75.33 GiB). Actual usage is 64.33 GiB for consumed memory (weights + non-torch), 3.32 GiB for peak activation, and 0.65 GiB for CUDAGraph memory. Replace gpu_memory_utilization config with `--kv-cache-memory=7387873280` (6.88 GiB) to fit into requested memory, or `--kv-cache-memory=10767613952` (10.03 GiB) to fully utilize gpu memory. Current kv cache memory in use is 7.68 GiB.
+(Worker_TP1 pid=402) INFO 11-22 01:23:08 [model_runner.py:1165] Graph capturing finished in 12 secs, took 0.65 GiB
+(Worker_TP1 pid=402) INFO 11-22 01:23:08 [gpu_worker.py:1069] Free memory on device (78.46/79.3 GiB) on startup. Desired GPU memory utilization is (0.95, 75.33 GiB). Actual usage is 64.33 GiB for consumed memory (weights + non-torch), 3.32 GiB for peak activation, and 0.65 GiB for CUDAGraph memory. Replace gpu_memory_utilization config with `--kv-cache-memory=7387873280` (6.88 GiB) to fit into requested memory, or `--kv-cache-memory=10746642432` (10.01 GiB) to fully utilize gpu memory. Current kv cache memory in use is 7.68 GiB.
+(Worker_TP0 pid=401) INFO 11-22 01:23:08 [model_runner.py:1165] Graph capturing finished in 12 secs, took 0.65 GiB
+(Worker_TP0 pid=401) INFO 11-22 01:23:08 [gpu_worker.py:1069] Free memory on device (78.4/79.3 GiB) on startup. Desired GPU memory utilization is (0.95, 75.33 GiB). Actual usage is 64.33 GiB for consumed memory (weights + non-torch), 3.32 GiB for peak activation, and 0.65 GiB for CUDAGraph memory. Replace gpu_memory_utilization config with `--kv-cache-memory=7387873280` (6.88 GiB) to fit into requested memory, or `--kv-cache-memory=10683727872` (9.95 GiB) to fully utilize gpu memory. Current kv cache memory in use is 7.68 GiB.
+--- MoE gate closures (bits_x2 outside the fast-path sets)
+(Worker_TP0 pid=401) INFO 11-22 01:21:57 [quant.py:1262] VLLM_EXL3_MOE_V2 is set but the gate is closed: local expert 0 stores bits_x2 8, not one of (6, 4); these MoE layers keep moe_out.
+(Worker_TP0 pid=401) INFO 11-22 01:21:57 [quant.py:1256] VLLM_EXL3_MOE_V2_DRAFT is set but the gate is closed: (hidden, intermediate, top_k, local experts, global experts) = (5120, 640, 6, 384, 384), not one of [(5120, 512, 3, 128, 128), (5120, 640, 3, 128, 128), (5120, 2304, 3, 32, 128)]; these MoE layers keep moe_out.
+(Worker_TP0 pid=401) INFO 11-22 01:21:57 [quant.py:1521] VLLM_DEEPSEEK_V41_MOE_PREFILL_TC is set but the gate is closed: local expert 0 stores bits_x2 8, not one of (6, 4); these MoE layers keep their kernels in prefill steps.
+(Worker_TP0 pid=401) INFO 11-22 01:22:20 [quant.py:1262] VLLM_EXL3_MOE_V2 is set but the gate is closed: (hidden, intermediate, top_k, local experts, global experts) = (5120, 640, 3, 128, 128), not one of [(2560, 640, 10, 256, 512), (5120, 512, 6, 384, 384), (5120, 640, 6, 384, 384), (5120, 2304, 6, 96, 384)]; these MoE layers keep moe_out.
+(Worker_TP0 pid=401) INFO 11-22 01:22:20 [quant.py:1256] VLLM_EXL3_MOE_V2_DRAFT is set but the gate is closed: local expert 0 stores bits_x2 12, not one of (8,); these MoE layers keep moe_out.
+(Worker_TP0 pid=401) INFO 11-22 01:22:20 [quant.py:1521] VLLM_DEEPSEEK_V41_MOE_PREFILL_TC is set but the gate is closed: (hidden, intermediate, top_k, local experts, global experts) = (5120, 640, 3, 128, 128), not one of [(5120, 512, 6, 384, 384), (5120, 640, 6, 384, 384), (5120, 2304, 6, 96, 384)]; these MoE layers keep their kernels in prefill steps.
+--- errors / exl3 warnings (this start)
+(EngineCore pid=269) INFO 11-22 01:17:53 [core.py:136] Initializing a V1 LLM engine (v0.32.1rc1.dev515+ge05403fdc) with config: model='/models/DeepSeek-V4.1-Flash-1017-hybrid-exl3-fp8', speculative_config=SpeculativeConfig(method='dspark', model='/models/DeepSeek-V4.1-Flash-1017-hybrid-exl3-fp8', num_spec_tokens=7), tokenizer='/models/DeepSeek-V4.1-Flash-1017-hybrid-exl3-fp8', skip_tokenizer_init=False, tokenizer_mode=deepseek_v41, revision=None, tokenizer_revision=None, trust_remote_code=False, dtype=torch.bfloat16, max_seq_len=1048576, download_dir=None, load_format=exl3, tensor_parallel_size=4, pipeline_parallel_size=1, data_parallel_size=1, decode_context_parallel_size=1, dcp_comm_backend=ag_rs, disable_custom_all_reduce=False, quantization=exl3, quantization_config=None, enforce_eager=False, aux_output_config=AuxOutputConfig(enable_return_routed_experts=False, max_bytes=None), kv_cache_dtype=bfloat16, device_config=cuda, structured_outputs_config=StructuredOutputsConfig(backend='auto', disable_any_whitespace=False, disable_additional_properties=False, reasoning_parser='deepseek_v41', reasoning_parser_plugin='', enable_in_reasoning=False), observability_config=ObservabilityConfig(show_hidden_metrics_for_version=None, otlp_traces_endpoint=None, collect_detailed_traces=None, per_request_spec_decode_metrics='none', kv_cache_metrics=False, kv_cache_metrics_sample=0.01, custom_histogram_buckets=None, cudagraph_metrics=False, enable_layerwise_nvtx_tracing=False, enable_mfu_metrics=False, enable_mm_processor_stats=False, enable_logging_iteration_details=False, jit_monitor_mode='warn', jit_monitor_verbose=False), seed=0, served_model_name=DeepSeek-V4.1-Flash, enable_prefix_caching=True, enable_chunked_prefill=True, pooler_config=None, compilation_config={'mode': <CompilationMode.NONE: 0>, 'debug_dump_path': None, 'cache_dir': '', 'compile_cache_save_format': 'binary', 'backend': 'inductor', 'custom_ops': ['+quant_fp8', 'all', '+quant_fp8'], 'ir_enable_torch_wrap': False, 'splitting_ops': [], 'compile_mm_encoder': False, 'cudagraph_mm_encoder': False, 'encoder_cudagraph_token_budgets': [], 'encoder_cudagraph_max_vision_items_per_batch': 0, 'encoder_cudagraph_max_frames_per_batch': None, 'cudagraph_decoder_replay': True, 'decoder_replay_cudagraph_capture_sizes': [], 'decoder_replay_trim_threshold': 768, 'compile_sizes': [], 'compile_ranges_endpoints': [4096], 'inductor_compile_config': {'enable_auto_functionalized_v2': False, 'combo_kernels': True, 'benchmark_combo_kernel': True}, 'inductor_passes': {}, 'cudagraph_mode': <CUDAGraphMode.FULL_DECODE_ONLY: (2, 0)>, 'cudagraph_num_of_warmups': 1, 'cudagraph_capture_sizes': [2, 3, 4, 5, 6, 8, 9, 10, 12, 14, 15, 16, 18, 20, 21, 24, 25, 28, 30, 32, 35, 36, 40, 42, 48], 'cudagraph_copy_inputs': False, 'cudagraph_specialize_lora': True, 'use_inductor_graph_partition': False, 'pass_config': {'fuse_norm_quant': True, 'fuse_act_quant': True, 'fuse_attn_quant': False, 'fuse_allreduce_rms': False, 'enable_qk_norm_rope_fusion': False, 'fuse_rope_kvcache_cat_mla': False, 'fuse_act_padding': False, 'fuse_qk_norm_rope_kvcache': False}, 'max_cudagraph_capture_size': 48, 'dynamic_shapes_config': {'type': <DynamicShapesType.BACKED: 'backed'>, 'evaluate_guards': False, 'assume_32_bit_indexing': False}, 'local_cache_dir': None, 'fast_moe_cold_start': False, 'static_all_moe_layers': []}, kernel_config=KernelConfig(ir_op_priority=IrOpPriorityConfig(rms_norm=['vllm_c', 'native'], fused_add_rms_norm=['vllm_c', 'native'], gelu_and_mul_sparse=['triton', 'native']), enable_flashinfer_autotune=True, enable_rocm_segmented_attn_autotune=False, enable_cutedsl_warmup=True, enable_jit_warmup=True, monokernel=False, moe_backend='auto', sparse_indexer_topk_backend='auto', linear_backend='auto', linear_backend_per_quant=None)
+[transformers] You are using a model of type `deepseek_v41` to instantiate a model of type ``. This may be expected if you are loading a checkpoint that shares a subset of the architecture (e.g., loading a `sam2_video` checkpoint into `Sam2Model`), but is otherwise not supported and can yield errors. Please verify that the checkpoint is compatible with the model you are instantiating.
+[transformers] You are using a model of type `deepseek_v41` to instantiate a model of type ``. This may be expected if you are loading a checkpoint that shares a subset of the architecture (e.g., loading a `sam2_video` checkpoint into `Sam2Model`), but is otherwise not supported and can yield errors. Please verify that the checkpoint is compatible with the model you are instantiating.
+[transformers] You are using a model of type `deepseek_v41` to instantiate a model of type ``. This may be expected if you are loading a checkpoint that shares a subset of the architecture (e.g., loading a `sam2_video` checkpoint into `Sam2Model`), but is otherwise not supported and can yield errors. Please verify that the checkpoint is compatible with the model you are instantiating.
+[transformers] You are using a model of type `deepseek_v41` to instantiate a model of type ``. This may be expected if you are loading a checkpoint that shares a subset of the architecture (e.g., loading a `sam2_video` checkpoint into `Sam2Model`), but is otherwise not supported and can yield errors. Please verify that the checkpoint is compatible with the model you are instantiating.
+--- done

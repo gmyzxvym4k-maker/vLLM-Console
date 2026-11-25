@@ -1,0 +1,56 @@
+--- a/docker/prepare.sh
++++ b/docker/prepare.sh
+@@ -45,12 +45,12 @@
+ set -euo pipefail
+ 
+ # The checkpoints, at the Hub revisions this release was validated with.
+-EXPORT_REPO="${EXPORT_REPO:-LibertAIDAI/DeepSeek-V4.1-Flash-1017-EXL3-2.9bpw}"
+-EXPORT_REVISION="${EXPORT_REVISION:-c178a01284fc5c0e859d8668cffaac81ca8f4042}"
++EXPORT_REPO="${EXPORT_REPO:-LibertAIDAI/DeepSeek-V4.1-Flash-1017-EXL3-3.5bpw}"
++EXPORT_REVISION="${EXPORT_REVISION:-04a492fc3b4d25ddbab8f2d2f07f235ec77c9010}"
+ OFFICIAL_REPO="${OFFICIAL_REPO:-deepseek-ai/DeepSeek-V4.1-Flash-1017}"
+ OFFICIAL_REVISION="${OFFICIAL_REVISION:-1bae0e1088993b9b82de08f59de5be5a34e42170}"
+ # Their directories in the container (the release launch names them).
+-EXPORT_DIR=/models/DeepSeek-V4.1-Flash-1017-EXL3-2.9bpw
++EXPORT_DIR=/models/DeepSeek-V4.1-Flash-1017-EXL3-3.5bpw
+ OFFICIAL_DIR=/models/DeepSeek-V4.1-Flash-1017-engram
+ HYBRID_DIR=/models/DeepSeek-V4.1-Flash-1017-hybrid-exl3-fp8
+ # The hybrid build: EXL3 for the routed experts (target model and drafter
+--- a/start.sh
++++ b/start.sh
+@@ -158,13 +158,13 @@
+     *) MODELS_DIR="$SCRIPT_DIR/${MODELS_DIR#./}" ;;
+ esac
+ # The checkpoints, pinned to the Hub revisions this release was validated with.
+-EXPORT_REPO="${EXPORT_REPO:-LibertAIDAI/DeepSeek-V4.1-Flash-1017-EXL3-2.9bpw}"
++EXPORT_REPO="${EXPORT_REPO:-LibertAIDAI/DeepSeek-V4.1-Flash-1017-EXL3-3.5bpw}"
+ OFFICIAL_REPO="${OFFICIAL_REPO:-deepseek-ai/DeepSeek-V4.1-Flash-1017}"
+ EXPORT_HOST="$MODELS_DIR/${EXPORT_REPO##*/}"
+ OFFICIAL_HOST="$MODELS_DIR/${OFFICIAL_REPO##*/}"
+ HYBRID_HOST="$MODELS_DIR/DeepSeek-V4.1-Flash-1017-hybrid-exl3-fp8"
+ # Where the container sees them: the release launch reads these paths.
+-EXPORT_MOUNT=/models/DeepSeek-V4.1-Flash-1017-EXL3-2.9bpw
++EXPORT_MOUNT=/models/DeepSeek-V4.1-Flash-1017-EXL3-3.5bpw
+ OFFICIAL_MOUNT=/models/DeepSeek-V4.1-Flash-1017-engram
+ HYBRID_MOUNT=/models/DeepSeek-V4.1-Flash-1017-hybrid-exl3-fp8
+ HOST="${HOST:-127.0.0.1}"
+--- a/docker-compose.yml
++++ b/docker-compose.yml
+@@ -47,7 +47,7 @@
+     volumes:
+       - ./docker/prepare.sh:/recipe/prepare.sh:ro
+       - .:/checkout:ro
+-      - ${MODELS_DIR:-./models}/DeepSeek-V4.1-Flash-1017-EXL3-2.9bpw:/models/DeepSeek-V4.1-Flash-1017-EXL3-2.9bpw
++      - ${MODELS_DIR:-./models}/DeepSeek-V4.1-Flash-1017-EXL3-3.5bpw:/models/DeepSeek-V4.1-Flash-1017-EXL3-3.5bpw
+       - ${MODELS_DIR:-./models}/DeepSeek-V4.1-Flash-1017:/models/DeepSeek-V4.1-Flash-1017-engram
+       - ${MODELS_DIR:-./models}/DeepSeek-V4.1-Flash-1017-hybrid-exl3-fp8:/models/DeepSeek-V4.1-Flash-1017-hybrid-exl3-fp8
+       - ./cache:/cache
+@@ -92,7 +92,7 @@
+       - ./p2p_check.sh:/recipe/p2p_check.sh:ro
+       - ./p2p_probe.cu:/recipe/p2p_probe.cu:ro
+       - ./engram_placement.sh:/recipe/engram_placement.sh:ro
+-      - ${MODELS_DIR:-./models}/DeepSeek-V4.1-Flash-1017-EXL3-2.9bpw:/models/DeepSeek-V4.1-Flash-1017-EXL3-2.9bpw:ro
++      - ${MODELS_DIR:-./models}/DeepSeek-V4.1-Flash-1017-EXL3-3.5bpw:/models/DeepSeek-V4.1-Flash-1017-EXL3-3.5bpw:ro
+       - ${MODELS_DIR:-./models}/DeepSeek-V4.1-Flash-1017:/models/DeepSeek-V4.1-Flash-1017-engram:ro
+       - ${MODELS_DIR:-./models}/DeepSeek-V4.1-Flash-1017-hybrid-exl3-fp8:/models/DeepSeek-V4.1-Flash-1017-hybrid-exl3-fp8:ro
+       - ./cache:/cache

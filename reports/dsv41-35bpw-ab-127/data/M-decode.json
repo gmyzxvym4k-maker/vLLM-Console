@@ -1,0 +1,107 @@
+{
+ "tag": "mix3bpw",
+ "model": "DeepSeek-V4.1-Flash",
+ "reps": 5,
+ "started": "2026-11-22T11:39:05+0800",
+ "cases": [
+  {
+   "case": "single 2000 chars",
+   "n": 5,
+   "prompt_tokens": 1224,
+   "completion_tokens": 128,
+   "decode_median": 164.1,
+   "decode_min": 163.4,
+   "decode_p90": 164.4,
+   "decode_stdev": 0.4,
+   "ttft_median": 0.288,
+   "total_median": 1.06
+  },
+  {
+   "case": "single 12000 chars",
+   "n": 5,
+   "prompt_tokens": 7142,
+   "completion_tokens": 128,
+   "decode_median": 163.1,
+   "decode_min": 161.4,
+   "decode_p90": 163.1,
+   "decode_stdev": 0.7,
+   "ttft_median": 0.317,
+   "total_median": 1.1
+  },
+  {
+   "case": "single 48000 chars",
+   "n": 5,
+   "prompt_tokens": 28463,
+   "completion_tokens": 128,
+   "decode_median": 129.5,
+   "decode_min": 129.3,
+   "decode_p90": 131.3,
+   "decode_stdev": 4.1,
+   "ttft_median": 0.41,
+   "total_median": 1.39
+  },
+  {
+   "case": "single 12000 chars, 512 out",
+   "n": 3,
+   "prompt_tokens": 7142,
+   "completion_tokens": 512,
+   "decode_median": 206.3,
+   "decode_min": 206.1,
+   "decode_p90": 206.3,
+   "decode_stdev": 0.2,
+   "ttft_median": 0.311,
+   "total_median": 2.79
+  }
+ ],
+ "concurrency": {
+  "n": 4,
+  "waves": [
+   {
+    "wave": 1,
+    "ok": 4,
+    "agg_tps": 189.6,
+    "ttft_max": 1.41,
+    "decode_min": 57.4
+   },
+   {
+    "wave": 2,
+    "ok": 4,
+    "agg_tps": 188.7,
+    "ttft_max": 1.42,
+    "decode_min": 57.5
+   },
+   {
+    "wave": 3,
+    "ok": 4,
+    "agg_tps": 192.3,
+    "ttft_max": 1.36,
+    "decode_min": 58.3
+   },
+   {
+    "wave": 4,
+    "ok": 4,
+    "agg_tps": 185.2,
+    "ttft_max": 1.46,
+    "decode_min": 56.2
+   },
+   {
+    "wave": 5,
+    "ok": 4,
+    "agg_tps": 189.3,
+    "ttft_max": 1.4,
+    "decode_min": 58.3
+   },
+   {
+    "wave": 6,
+    "ok": 4,
+    "agg_tps": 188.8,
+    "ttft_max": 1.42,
+    "decode_min": 58.3
+   }
+  ],
+  "agg_median": 188.8,
+  "decode_min_min": 56.2,
+  "ttft_max_max": 1.46
+ },
+ "finished": "2026-11-22T11:39:51+0800"
+}

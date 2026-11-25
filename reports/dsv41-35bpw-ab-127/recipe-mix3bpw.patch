@@ -1,0 +1,67 @@
+--- a/start.sh	2026-11-16 13:43:52.529820800 +0800
++++ b/start.sh	2026-11-22 11:00:04.839381256 +0800
+@@ -158,13 +158,13 @@
+     *) MODELS_DIR="$SCRIPT_DIR/${MODELS_DIR#./}" ;;
+ esac
+ # The checkpoints, pinned to the Hub revisions this release was validated with.
+-EXPORT_REPO="${EXPORT_REPO:-LibertAIDAI/DeepSeek-V4.1-Flash-1017-EXL3-2.9bpw}"
++EXPORT_REPO="${EXPORT_REPO:-local/DeepSeek-V4.1-Flash-1017-EXL3-mix3bpw}"
+ OFFICIAL_REPO="${OFFICIAL_REPO:-deepseek-ai/DeepSeek-V4.1-Flash-1017}"
+ EXPORT_HOST="$MODELS_DIR/${EXPORT_REPO##*/}"
+ OFFICIAL_HOST="$MODELS_DIR/${OFFICIAL_REPO##*/}"
+ HYBRID_HOST="$MODELS_DIR/DeepSeek-V4.1-Flash-1017-hybrid-exl3-fp8"
+ # Where the container sees them: the release launch reads these paths.
+-EXPORT_MOUNT=/models/DeepSeek-V4.1-Flash-1017-EXL3-2.9bpw
++EXPORT_MOUNT=/models/DeepSeek-V4.1-Flash-1017-EXL3-mix3bpw
+ OFFICIAL_MOUNT=/models/DeepSeek-V4.1-Flash-1017-engram
+ HYBRID_MOUNT=/models/DeepSeek-V4.1-Flash-1017-hybrid-exl3-fp8
+ HOST="${HOST:-127.0.0.1}"
+--- a/docker/prepare.sh	2026-11-09 19:52:55.703856163 +0800
++++ b/docker/prepare.sh	2026-11-22 11:31:25.245079971 +0800
+@@ -45,12 +45,12 @@
+ set -euo pipefail
+ 
+ # The checkpoints, at the Hub revisions this release was validated with.
+-EXPORT_REPO="${EXPORT_REPO:-LibertAIDAI/DeepSeek-V4.1-Flash-1017-EXL3-2.9bpw}"
+-EXPORT_REVISION="${EXPORT_REVISION:-c178a01284fc5c0e859d8668cffaac81ca8f4042}"
++EXPORT_REPO="${EXPORT_REPO:-local/DeepSeek-V4.1-Flash-1017-EXL3-mix3bpw}"
++EXPORT_REVISION="${EXPORT_REVISION:-}"
+ OFFICIAL_REPO="${OFFICIAL_REPO:-deepseek-ai/DeepSeek-V4.1-Flash-1017}"
+ OFFICIAL_REVISION="${OFFICIAL_REVISION:-1bae0e1088993b9b82de08f59de5be5a34e42170}"
+ # Their directories in the container (the release launch names them).
+-EXPORT_DIR=/models/DeepSeek-V4.1-Flash-1017-EXL3-2.9bpw
++EXPORT_DIR=/models/DeepSeek-V4.1-Flash-1017-EXL3-mix3bpw
+ OFFICIAL_DIR=/models/DeepSeek-V4.1-Flash-1017-engram
+ HYBRID_DIR=/models/DeepSeek-V4.1-Flash-1017-hybrid-exl3-fp8
+ # The hybrid build: EXL3 for the routed experts (target model and drafter
+@@ -61,8 +61,8 @@
+ HYBRID_METHOD=deepseek_v4_fp8
+ # sha256 of the files the build writes, as validated. The same inputs always
+ # give the same bytes; anything else is not the validated checkpoint.
+-HYBRID_SHA256="config.json=ebc5ca822e4af47f63f7ac5707ea09a5f5af4ea00284912ba0f92a7c3bb7a78f
+-model.safetensors.index.json=e96523840003f6ca8f071250343f8188937fd9ed684dba1f713217b9c0574aba
++HYBRID_SHA256="config.json=9228c320cf62d751bea96198ef7a4d82c4af77599247d14039978fd12c9a70ec
++model.safetensors.index.json=0ff63467aef88d701f673a77f1032b0b4236579502543edf489ef0c1493489fc
+ quantization_config.json=c6cdf9f915cb7fa48b7564243fd179f9b8530a9f2bd5d17b91c6dbb4f8ec1e15"
+ NEED_DISK_GB="${NEED_DISK_GB:-680}"
+ CACHE=/cache
+--- a/docker-compose.yml	2026-11-16 13:37:33.556603596 +0800
++++ b/docker-compose.yml	2026-11-22 10:59:51.971300051 +0800
+@@ -47,7 +47,7 @@
+     volumes:
+       - ./docker/prepare.sh:/recipe/prepare.sh:ro
+       - .:/checkout:ro
+-      - ${MODELS_DIR:-./models}/DeepSeek-V4.1-Flash-1017-EXL3-2.9bpw:/models/DeepSeek-V4.1-Flash-1017-EXL3-2.9bpw
++      - ${MODELS_DIR:-./models}/DeepSeek-V4.1-Flash-1017-EXL3-mix3bpw:/models/DeepSeek-V4.1-Flash-1017-EXL3-mix3bpw
+       - ${MODELS_DIR:-./models}/DeepSeek-V4.1-Flash-1017:/models/DeepSeek-V4.1-Flash-1017-engram
+       - ${MODELS_DIR:-./models}/DeepSeek-V4.1-Flash-1017-hybrid-exl3-fp8:/models/DeepSeek-V4.1-Flash-1017-hybrid-exl3-fp8
+       - ./cache:/cache
+@@ -92,7 +92,7 @@
+       - ./p2p_check.sh:/recipe/p2p_check.sh:ro
+       - ./p2p_probe.cu:/recipe/p2p_probe.cu:ro
+       - ./engram_placement.sh:/recipe/engram_placement.sh:ro
+-      - ${MODELS_DIR:-./models}/DeepSeek-V4.1-Flash-1017-EXL3-2.9bpw:/models/DeepSeek-V4.1-Flash-1017-EXL3-2.9bpw:ro
++      - ${MODELS_DIR:-./models}/DeepSeek-V4.1-Flash-1017-EXL3-mix3bpw:/models/DeepSeek-V4.1-Flash-1017-EXL3-mix3bpw:ro
+       - ${MODELS_DIR:-./models}/DeepSeek-V4.1-Flash-1017:/models/DeepSeek-V4.1-Flash-1017-engram:ro
+       - ${MODELS_DIR:-./models}/DeepSeek-V4.1-Flash-1017-hybrid-exl3-fp8:/models/DeepSeek-V4.1-Flash-1017-hybrid-exl3-fp8:ro
+       - ./cache:/cache

@@ -1,0 +1,524 @@
+--- /tmp/pp5repo/start_vllm_v41_pp5.sh	2026-11-23 20:25:10
++++ start_vllm_v41_pp4_170hx.sh	2026-11-23 20:35:33
+@@ -1,97 +1,78 @@
+ #!/usr/bin/env bash
+ # =============================================================================
+-# DeepSeek-V4.1-Flash 一键启动（影子源层均衡 PP5/PP6 · 纯显存模式）
+-#   ◆ 引擎: wtdcode/vllm-backport 本地编译 + 影子源层补丁（conda env vllm-v41）
+-#   ◆ 模型: /model/DeepSeek-V4.1-Flash （Native FP4 + Engram/ngram）
+-#   ◆ 并行: --pp 5（默认）切分 8,8,8,8,8 ｜ --pp 6 切分 7,7,7,7,7,5，段数即
+-#           --pipeline-parallel-size，配合 --tensor-parallel-size 1
+-#           （heads=64 / kv_heads=1 不能被 PP 整除，TP 不可行）
++# DeepSeek-V4.1-Flash 一键启动（影子源层均衡 PP4 · 4×CMP 170HX 80G · 纯显存模式）
++#
++#   本脚本由 lazymio / 344303947 的 PP5 配方（dsv41-pp5/start_vllm_v41_pp5.sh）
++#   适配到 4 卡：PP 5/6 → PP 4，切分 10,10,10,10，其余策略沿用作者实测结论。
++#
++#   ◆ 引擎: wtdcode/vllm-backport 本地编译 + 影子源层补丁（本仓库源码）
++#   ◆ 模型: 原版 DeepSeek-V4.1-Flash（Native FP4 专家 + FP8 dense + Engram）
++#           默认 /media/ll/data/dsv41-models/DeepSeek-V4.1-Flash-1017（476 GiB）
++#           注意：不是 EXL3-hybrid 目录，那套是线上 8000 实例用的量化版。
++#   ◆ 并行: --pp 4（默认）切分 10,10,10,10 ｜ --pipeline-parallel-size 4
++#           ｜ --tensor-parallel-size 1（heads=64 / kv_heads=1 不能 TP 整除）
+ #   ◆ ngram: --engram-config '{"cpu_offload":true}' 把 ~203GB engram 表卸到钉住内存
+-#            经 UVA 读取（layers.1@rank0 / layers.14@rank2 各 ~101GB，PP6）
+-#   ◆ 权重:  PP5 每 rank ~60-61.5GB；PP6 每 rank 6-7 层 ≈48GB，余量大幅变多
++#            经 UVA 读取（layers.1@rank0 / layers.14@rank1 各 ~101GB，PP4）
+ #
+-# ★ 影子源层（本 fork 定制，打破 KV 共享组墙）:
++# ★ 影子源层（fork 定制，打破 KV 共享组墙）:
+ #   v4.1 压缩层必须读取 KV 源层（kv_source_layer_ids=[2,8,14,20]）的压缩 KV /
+-#   indexer K / candidate，上游要求同 rank 同组 —— 原生只允许 2,6,6,6,20 切分
+-#   （{20-39} 20 层组 147.8GB 独占一卡，必须卸 ~110GB 专家 → decode 仅 10-16 t/s）。
++#   indexer K / candidate，上游要求同 rank 同组 —— 原生只允许 2,6,6,6,20 切分。
+ #   本 fork 让消费 rank 用源层 prefix 实例化"影子 attention"，从 PP 边界接收
+-#   源层注意力输入 x（[T,5120]bf16 ≈10KB/token）本地精确重算 KV。影子计划完全按
+-#   PP 段数 + VLLM_PP_LAYER_PARTITION 自动推导（不写死段数）：
+-#     PP5(8,8,8,8,8): rank2 影子14、rank3/4 影子20
+-#     PP6(7,7,7,7,7,5): rank1 影子2、rank3/4/5 影子20
+-#   代码: vllm/models/deepseek_v4_1/{shadow_source.py,nvidia/model.py,attention.py}
++#   源层注意力输入 x（[T,5120]bf16 ≈10KB/token）本地精确重算 KV。
++#   影子计划按 PP 段数 + VLLM_PP_LAYER_PARTITION 自动推导（不写死段数）：
++#     PP4(10,10,10,10): rank1 影子8、rank3 影子20
++#       - 源 2 的消费者 3-7 全在 rank0 → 无需影子
++#       - 源 8 的消费者 9-13 跨 rank0/rank1 → rank1 托管影子 8
++#       - 源 14 与消费者 15-19 同在 rank1 → 无需影子
++#       - 源 20 的消费者 21-39 跨 rank2/rank3 → rank3 托管影子 20
+ #
+-# ★ PCIe 链路分布（启动时会打印 rank→链路表并给建议）:
+-#   本机 6 卡实测: GPU0/4/5 = Gen2 x16，GPU2/3 = Gen2 x8，GPU1 = Gen2 x4。
+-#   NCCL P2P 实测带宽 ≈ min(两端链路): x16↔x16 6.7GB/s，x16↔x8 3.3，x16↔x4 1.7。
+-#   （GPU1-5 间 torch 裸拷贝 400-5000GB/s 是矿卡 BAR1 P2P 映射的缓存假象，
+-#    NCCL 不走该路径，故仍以链路宽度为准。）
+-#   两条准则（脚本只提示，不自动改卡序）:
+-#     1) 最窄链路的卡放【最后一段】—— 两端段各只有 1 个 PP 边界（中间段 2 个），
+-#        且最后一段层数最少；层 1（engram）被层连续性钉死在第一段，故 x4 卡不能当
+-#        第一段（DSpark 的草稿模型/aux 层 37-39 也必须在最后一段）。
+-#     2) engram 层（L1/L14）尽量放 x16 卡 —— engram 表经 UVA 走 PCIe 随机读。
+-#   PP6 默认 --gpus 0,5,4,3,2,1: rank0/1/2 吃满三张 x16（engram L1/L14 + 2 份
+-#     流量的 0-1 边界），x4 卡落末段；各段实测 6.7/6.7/3.3/3.3/1.7 GB/s。
+-#   PP5 默认 --gpus 0,4,5,3,2: 跳过 x4 卡，rank0/1 吃 x16（engram L1/L14），
+-#     末段 x8；各段实测 6.7/6.7/3.3/3.3 GB/s。
++# ★ 4 卡适配的关键账（作者每层 ≈7.4GB，40 层）:
++#   rank0(L0-9)  = 74.0 + embed1.3 + vision1.0 ≈ 76.3GB
++#   rank1(L10-19)= 74.0 + 影子8  ≈ 74.2GB
++#   rank2(L20-29)= 74.0 + 影子14 ≈ 74.2GB（源14 同段，影子开销仅计划态）
++#   rank3(L30-39)= 74.0 + head1.3 + 影子20 ≈ 75.5GB（+dspark mtp 8.4 → 83.9GB）
++#   卡 81920MiB = 85.9GB；util 0.97 → 83.3GB
++#     → 默认（无投机）最紧的 rank0 余 ~7.0GB 给 KV/激活/图，比作者 PP5 的
++#       1.44GiB KV 宽裕得多；KV ≈ 6.5GiB（约 7M token 量级，按 0.9KB/token 估）
++#     → 开 --dspark 时末段落差 ~0.6GB，默认自动卸 4GB 专家；也可改
++#       --gpu-util 0.98 不卸（余量小，长 prefill 有 OOM 风险，需实测）
+ #
+-# ★ DSpark（投机解码）: num_speculative_tokens=5（= 模型 dspark_block_size）。
+-#   PP6 默认开启（--plain 关闭）；PP5 保持默认关闭（--dspark 开启）。
+-#   PP>1 需要 v4.1 模型声明 supports_aux_hidden_states_over_pp（本 fork 已加），
+-#   否则加载期报 "does not support dspark with pipeline parallelism"。
++# ★ PCIe 链路（本机与作者机器不同）:
++#   作者 6 卡: GPU0/4/5 Gen2 x16、GPU2/3 Gen2 x8、GPU1 Gen2 x4（NCCL 6.7/3.3/1.7）
++#   本机 4 卡: 全部 Gen3 x16，cuMemcpyPeer 实测 13.4GB/s（2026-11-23 已测）
++#   → 无"窄链路末置"问题；NCCL P2P 仍默认禁用（沿用作者结论：170HX 的 BAR1
++#     P2P 在 NCCL 侧有异常、走 host 反而 prefill 快 7-10%），用 --nccl-p2p 做 A/B。
+ #
+-# 显存预算（PP5 8,8,8,8,8，每层 7.4GB，卡 63GiB≈67.7GB）:
+-#   rank0(L0-7)   = 59.2 + embed1.3 + vision1.0 ≈ 61.5GB
+-#   rank1(L8-15)  = 59.2
+-#   rank2(L16-23) = 59.2 + 影子14 ≈ 59.4
+-#   rank3(L24-31) = 59.2 + 影子20 ≈ 59.4
+-#   rank4(L32-39) = 59.2 + head1.3 + 影子20 ≈ 60.7
+-#   实测 2026-09-14：移植 marlin_staged（repack 走 host RAM，无 raw+packed 双份）后
+-#   全驻留(0,0,0,0,0)成功，util 0.97 下 KV 1.44GiB，速度 ~10x，prefill ~4.6k tok/s。
+-#   --dspark 时 rank4 需再放 mtp ~8.4GiB → 卸 9GB（未实测）。
+-#   显存预算（PP6 7,7,7,7,7,5，每层 ≈6.9GiB；GPU 按默认 --gpus 0,5,4,3,2,1）:
+-#   rank0 GPU0 L0-6  ≈48.3+embed+vision/engramL1   rank1 GPU5 L7-13 ≈48.3+影子2
+-#   rank2 GPU4 L14-20≈48.5(engramL14)              rank3 GPU3 L21-27≈48.5(影子20)
+-#   rank4 GPU2 L28-34≈48.5(影子20)
+-#   rank5 GPU1 L35-39≈34.5+head1.2+影子0.2+dspark8.4 ≈44.3（x4 卡放这里）
+-#   中间段空余 ≈12GiB → KV 池（取各段最小值）远大于 PP5。
++# ★ DSpark（投机解码）: num_speculative_tokens=5（= 模型 dspark_block_size）
++#   PP4 默认关闭（末段放不下 mtp，需卸载换空间）；--dspark 开启并自动卸 4GB。
++#   PP>1 需要 v4.1 模型声明 supports_aux_hidden_states_over_pp（fork 已加）。
+ #
+-# ★ PP6 显存临界（2026-09-19 实测）: util 0.97 下 rank2(GPU4) 运行期 OOM。
+-#   rank2 权重最大（51.9GiB）且含 engram L14，util 0.97 时 KV 池 7.7GiB、非 KV 余量
+-#   仅 ~1.9GiB；长 prefill 时每层 attention 的 q_out（[T,64,512]bf16，T=8096 时
+-#   ~530MB）+ sparse indexer 的 fp8 logits（~142MB）+ 运行期 Triton JIT 编译
+-#   （warmup 只覆盖 tokens=16 的小 shape，长 prefill 首次触发）叠加，CUDA 仅剩
+-#   19MB 时 new_empty 失败（expandable_segments mapping failed OOM）。
+-#   → PP6 默认 gpu-util 设为 0.89：0.90 时 GPU4 满负载仅剩 ~1.5GiB（< 矿工需求
+-#     ≈1.8GiB/卡），再降 0.01（≈655MiB）后方能覆盖长 prefill 尖峰与「同卡共存
+-#     挖矿」的矿工（pearlhash 实测 ≈1.8GiB/卡）。如需更大 KV 可显式调高，但须
+-#     先验证长 prefill 与共存余量；PP5 不受影响，仍默认 0.97。
+-#
+-# 用法: ./start_vllm_v41_pp5.sh [选项]
+-#   --pp N          流水线并行段数：5（默认，5 卡）或 6（6 卡）
++# 用法: ./start_vllm_v41_pp4_170hx.sh [选项]
++#   --pp N          流水线并行段数（本机只支持 4；默认 4）
+ #   --layers L       手动指定切分（逗号分隔，和必须 40，段数=PP，末段≥3 含层 37-39）
+-#   --port P         API 端口（默认 9004）
+-#   --gpus LIST      使用的卡，逗号分隔（默认已按 PCIe/NCCL 实测最优排好：
+-#                    PP6 → 0,5,4,3,2,1 ｜ PP5 → 0,4,5,3,2）
+-#                    顺序即 PP rank 顺序 —— 最窄链路的那张请放末尾
++#   --port P         API 端口（默认 9010，避开线上 8000）
++#   --gpus LIST      使用的卡（默认 0,1,2,3；顺序即 PP rank 顺序）
++#   --model DIR      模型目录（默认自动探测原版 476GiB 检查点）
++#   --vllm-root DIR  fork 源码/安装根（默认 /home/ll/works/vllm-backport）
++#   --venv DIR       Python 环境（默认 /home/ll/vllm-v41-env；不存在则回退 conda）
+ #   --maxlen N       上下文长度（默认 1048576=1M，模型原生上限）
+-#   --gpu-util N     gpu_memory_utilization（默认 PP5=0.97 / PP6=0.89，见显存临界说明）
+-#   --dspark         启用 DSpark 投机解码 x5（PP6 默认开启）
+-#   --plain          关闭 DSpark（PP5 默认）
++#   --gpu-util N     gpu_memory_utilization（默认 0.97）
++#   --dspark         启用 DSpark 投机解码 x5（默认关）
++#   --plain          关闭 DSpark（默认行为，显式指定等价）
+ #   --offload-gb N   各 rank 专家卸载 GB（0=纯显存）
+ #   --offload-ranks L 逐 rank 卸载预算（逗号分隔，必须 PP 个值）
+-#   --max-batched N  max-num-batched-tokens（默认 2048）
++#   --max-batched N  max-num-batched-tokens（默认 8096）
+ #   --max-seqs N     max-num-seqs（默认 16）
+-#   --piecewise      cudagraph 用 PIECEWISE（比 FULL_AND_PIECEWISE 省显存，decode 略慢）
+-#   --eager          enforce-eager 关 cudagraph（诊断用，排除图捕获干扰）
+-#   --cg16           CUDA Graph capture 上限 16（默认；实测并发 4 起恢复 graph 覆盖）
+-#   --cg8            退回 capture 上限 8（旧行为）
++#   --piecewise      cudagraph 用 PIECEWISE（省显存，decode 略慢）
++#   --eager          enforce-eager 关 cudagraph（诊断用）
++#   --cg16            CUDA Graph capture 上限 16（默认）
++#   --cg8             退回 capture 上限 8（旧行为）
+ #   --long-prefill N 长 prefill 每步最多 N token（默认 2048；0=不限）
+ #   --spec-tokens N  DSpark 草稿 token 数（默认 5）
+-#   --nccl-p2p       恢复 NCCL P2P（默认禁用 P2P，走 host，prefill 更快）
+-#   --legacy-offload 退回旧模式: 切分 2,6,6,6,20 + rank4 卸 102/110GB（仅 PP5）
+-#   --dry-run        只打印链路表 + env + 完整命令行后退出（不查卡、不启动）
++#   --nccl-p2p       恢复 NCCL P2P（默认禁用 P2P，走 host）
++#   --no-drop-cache  跳过启动前 page cache 清理
++#   --allow-any-model  跳过模型目录形态检查（专家非 fp4/层数非 40 时不报错）
++#   --dry-run        只打印链路表 + env + 完整命令行后退出（不激活环境、不启动）
+ #   --bg             后台运行（默认前台显示日志）
+ #   --force          启动前强制清理本端口的旧实例（默认绝不杀任何进程）
+ # 日志:   ~/logs/vllm_v41_pp${PP}_*.log
+@@ -99,63 +80,47 @@
+ # =============================================================================
+ set -euo pipefail
+ 
+-# ---- 固定约定 -----------------------------------------------------------------
+-ENV_NAME=vllm-v41
+-VLLM_ROOT=/home/sean/works/vllm-backport
+-# 模型权重：优先用快盘副本（/home 所在 aigo P7000Y：随机读 1.7GB/s+），
+-# 根盘的 Yottamstear 盘随机读仅 ~18MB/s，加载期会拖慢几十倍；快盘副本
+-# 由 /models/models/DeepSeek-V4.1-Flash（HDD 备份）复制而来。
+-if [ -d /home/sean/models/DeepSeek-V4.1-Flash ]; then
+-  MODEL_DIR=/home/sean/models/DeepSeek-V4.1-Flash
+-else
+-  MODEL_DIR=/model/DeepSeek-V4.1-Flash
+-fi
+-API_KEY='sk-***REDACTED***'
+-LOG_DIR="$HOME/logs"
++# ---- 固定约定（可在环境里覆盖）------------------------------------------------
++MODEL_DIR="${MODEL_DIR:-}"
++VLLM_ROOT="${VLLM_ROOT:-/home/ll/works/vllm-backport}"
++VLLM_VENV="${VLLM_VENV:-/home/ll/vllm-v41-env}"
++CONDA_ROOT="${CONDA_ROOT:-$HOME/miniconda3}"
++ENV_NAME="${ENV_NAME:-vllm-v41}"
++LOG_DIR="${LOG_DIR:-$HOME/logs}"
++SUDO_PW_FILE="${SUDO_PW_FILE:-$HOME/.console-sudo}"
++# 线上 recipe 的 .env：仅用于复用 API key，不改动它
++RECIPE_ENV="${RECIPE_ENV:-/home/ll/dsv41-flash-cmp170hx-recipe/.env}"
++API_KEY="${API_KEY:-}"
++
+ NUM_LAYERS=40
+ 
+ # ---- 可配置项 -----------------------------------------------------------------
+-PORT=9004
+-PP=5
++PORT=9010
++PP=4
+ GPUS=""
+ LAYERS=""
+ MAXLEN=1048576
+-# 未指定时按 PP 落定：PP5 用 0.97（实测稳定），PP6 用 0.89（见下方 OOM 与共存说明）。
+ GPU_UTIL=""
+-# 每 rank 专家 UVA 卸载预算（GB，逗号分隔，按 PP rank；--cpu-offload-gb 取其最大值激活 UVA）。
+-# 实测校准(2026-09-14, PCIe Gen2 + staged Marlin repack)：全驻留(0,...,0)已可行：
+-# 移植 marlin_staged 后加载期无 raw+packed 双份峰值，KV 1.44GiB（util 0.97），
+-# P1 13.3s→1.4s、P4 65.7s→6.2s（~10x），prefill ~4.6k tok/s，60K 长上下文正常。
+-# 如需更大 KV/并发可上调卸载量换取 KV 空间（PCIe 很慢，优先调 --layers 均分）。
+-OFFLOAD_RANKS=""
+ OFFLOAD_GB_ARG=""
+ OFFLOAD_SET=0
+ PP_PARTITION=""
+ MAX_BATCHED=8096
+-# 每步最大并发序列。默认 16：与 cg16 匹配（capture 上限 16），允许更高并发吞吐；
+-# KV 池大小不随此项变化（调度器按 KV 预算限制实际并发）。用 --max-seqs 调整。
+ MAX_SEQS=16
+-# CUDA Graph capture 上限。默认 16：实测 max=8 在 spec decode 下覆盖不足
+-# （并发 4 时掉出 graph，聚合吞吐 +38%/单流 decode +60% 由扩到 16 恢复）；
+-# 16 与 8 的 KV 池一致、启动无副作用。用 --cg8 退回旧值。
+ CG16=1
+-# 长 prefill 每步最多调度的 token 数（0=不限）。默认 2048：实测（6xA100 PP6，
+-# 无矿工）短请求 TTFT 10.6s→4.2s（-60%），长请求自身 13.1s→11.7s（也更快），
+-# 双赢。用 `--long-prefill 0` 回退。
+-LONG_PREFILL=2048
+-# DSpark 每步草稿 token 数（默认 5）。真实文本 accept 率与随机词不同，可用 --spec-tokens 调 3/7。
++LONG_PREFILL=2048
+ NUM_SPEC_TOKENS=5
+-# 170HX 的 P2P 路径有已知异常（BAR1 假象）。实测禁用 P2P（走 host）后 prefill 快 ~7-10%、
+-# decode 持平，故默认禁用。用 --nccl-p2p 恢复 P2P。
++# 170HX 的 NCCL P2P 路径有已知异常（作者在 6 卡机上实测）。本机 P2P 数据通路
++# 是好的（13.4GB/s 校验通过），但 NCCL 选路未必同样好 → 默认仍走 host，
++# 想 A/B 就加 --nccl-p2p。
+ NCCL_P2P=0
+ PIECEWISE=0
+ EAGER=0
+-# 投机解码三态: ""=未指定（按 PP 落定） / plain / dspark
+ SPEC_MODE=""
+-LEGACY=0
+ FG=1
+ FORCE=0
+ DRY=0
++DROP_CACHE=1
++ALLOW_ANY_MODEL=0
+ NAME=DeepSeek-V4.1-Flash
+ 
+ while [ $# -gt 0 ]; do
+@@ -164,6 +129,9 @@
+     --layers)      LAYERS="$2"; shift 2 ;;
+     --port)        PORT="$2"; shift 2 ;;
+     --gpus)        GPUS="$2"; shift 2 ;;
++    --model)       MODEL_DIR="$2"; shift 2 ;;
++    --vllm-root)   VLLM_ROOT="$2"; shift 2 ;;
++    --venv)        VLLM_VENV="$2"; shift 2 ;;
+     --maxlen)      MAXLEN="$2"; shift 2 ;;
+     --gpu-util)    GPU_UTIL="$2"; shift 2 ;;
+     --offload-gb)    OFFLOAD_GB_ARG="$2"; OFFLOAD_SET=1; shift 2 ;;
+@@ -179,7 +147,8 @@
+     --eager)         EAGER=1; shift ;;
+     --dspark)        SPEC_MODE=dspark; shift ;;
+     --plain)         SPEC_MODE=plain; shift ;;
+-    --legacy-offload) LEGACY=1; shift ;;
++    --no-drop-cache) DROP_CACHE=0; shift ;;
++    --allow-any-model) ALLOW_ANY_MODEL=1; shift ;;
+     --dry-run)     DRY=1; shift ;;
+     --bg)          FG=0; shift ;;
+     --force)       FORCE=1; shift ;;
+@@ -192,21 +161,22 @@
+ log() { echo -e "$(date '+%F %T') [INFO]  $*"; }
+ die() { echo -e "$(date '+%F %T') [ERROR] $*" >&2; exit 1; }
+ 
++# sudo 助手：优先免密；否则用本机既有的 ~/.console-sudo（不打印、不落盘）
++_sudo() {
++  if sudo -n true 2>/dev/null; then sudo "$@"; return $?; fi
++  if [ -r "$SUDO_PW_FILE" ]; then sudo -S -p '' "$@" < "$SUDO_PW_FILE"; return $?; fi
++  return 1
++}
++
+ # ---- 0. PP 预设与切分校验 ------------------------------------------------------
+ case "$PP" in
+-  5) PP_DEFAULT="8,8,8,8,8"; GPUS_DEFAULT="0,4,5,3,2"; GPU_UTIL_DEFAULT=0.97 ;;
+-  6) PP_DEFAULT="7,7,7,7,7,5"; GPUS_DEFAULT="0,5,4,3,2,1"; GPU_UTIL_DEFAULT=0.89 ;;
+-  *) die "--pp 只支持 5 或 6（当前 --pp $PP）" ;;
++  4) PP_DEFAULT="10,10,10,10"; GPUS_DEFAULT="0,1,2,3"; GPU_UTIL_DEFAULT=0.97 ;;
++  *) die "本机 4 卡：--pp 只支持 4（当前 --pp $PP）。5/6 卡请用作者原脚本。" ;;
+ esac
+ [ -n "$GPUS" ] || GPUS="$GPUS_DEFAULT"
+ [ -n "$GPU_UTIL" ] || GPU_UTIL="$GPU_UTIL_DEFAULT"
+ 
+-if [ "$LEGACY" = "1" ]; then
+-  [ "$PP" = "5" ] || die "--legacy-offload 只对 --pp 5 有意义（它靠 2,6,6,6,20 把 L20-39 整组放末卡）"
+-  [ -z "$LAYERS" ] || die "--legacy-offload 与 --layers 互斥"
+-  PP_PARTITION="2,6,6,6,20"
+-  MODE_DESC=旧模式卸载
+-elif [ -n "$LAYERS" ]; then
++if [ -n "$LAYERS" ]; then
+   PP_PARTITION="$LAYERS"
+   MODE_DESC=自定义切分
+ else
+@@ -230,8 +200,45 @@
+   _s=$(( _s + _PL[_i] ))
+ done
+ 
+-# ---- 0b. 投机解码与卸载预算（按 PP 落定）---------------------------------------
+-[ -n "$SPEC_MODE" ] || { if [ "$PP" = "6" ]; then SPEC_MODE=dspark; else SPEC_MODE=plain; fi; }
++# ---- 0b. 模型目录探测（必须是原版 476GiB 检查点）------------------------------
++if [ -z "$MODEL_DIR" ]; then
++  for _c in /media/ll/data/dsv41-models/DeepSeek-V4.1-Flash-1017 \
++            /model/DeepSeek-V4.1-Flash \
++            "$HOME/models/DeepSeek-V4.1-Flash"; do
++    [ -d "$_c" ] && MODEL_DIR="$_c" && break
++  done
++fi
++[ -n "$MODEL_DIR" ] && [ -d "$MODEL_DIR" ] || die "找不到原版模型目录；用 --model /path 指定（例如 /media/ll/data/dsv41-models/DeepSeek-V4.1-Flash-1017）"
++
++if [ "$ALLOW_ANY_MODEL" = "0" ]; then
++  _cfg="$MODEL_DIR/config.json"
++  if [ -r "$_cfg" ]; then
++    python3 - "$_cfg" <<'PY' || die "模型目录形态不对：需要原版 DeepSeek-V4.1-Flash（40 层 / MXFP4 专家 / FP8 dense）。确要用别的目录请加 --allow-any-model"
++import json, sys
++c = json.load(open(sys.argv[1]))
++t = c.get("text_config", c)
++layers = t.get("num_hidden_layers")
++q = c.get("quantization_config") or {}
++exp = q.get("expert_dtype")
++ok = (layers == 40) and (exp == "fp4")
++print(f"model check: layers={layers} expert_dtype={exp} -> {'OK' if ok else 'MISMATCH'}")
++sys.exit(0 if ok else 1)
++PY
++  else
++    die "$MODEL_DIR/config.json 不可读；确认模型目录完整"
++  fi
++  # 原版是 48 个 shard；hybrid/EXL3 目录形态不同，误用会加载出半套权重
++  _n=$(ls "$MODEL_DIR"/*.safetensors 2>/dev/null | wc -l)
++  [ "$_n" -ge 40 ] || log "⚠ 只有 $_n 个 safetensors，原版应为 48 个（继续但请确认目录）"
++fi
++
++# ---- 0c. 投机解码与卸载预算（按 PP 落定）---------------------------------------
++if [ -n "$SPEC_MODE" ]; then
++  :
++else
++  # PP4 末段 10 层已 ≈75.5GB，再加 mtp 8.4GB 会顶到 util 上限 → 默认不开
++  SPEC_MODE=plain
++fi
+ PLAIN=1; [ "$SPEC_MODE" = "dspark" ] && PLAIN=0
+ 
+ if [ -n "$OFFLOAD_GB_ARG" ]; then
+@@ -241,14 +248,11 @@
+   OFFLOAD_SET=1
+ fi
+ if [ "$OFFLOAD_SET" = "0" ]; then
+-  if [ "$LEGACY" = "1" ]; then
+-    if [ "$PLAIN" = "1" ]; then OFFLOAD_RANKS="0,0,0,0,102"; else OFFLOAD_RANKS="0,0,0,0,110"; fi
+-  elif [ "$PLAIN" = "0" ] && [ "$PP" = "5" ]; then
+-    # dspark 未在 PP5 全驻留下实测：rank4 加 mtp 的 ~8.4GiB，卸 9GB 腾空间。
+-    OFFLOAD_RANKS="0,0,0,0,9"
++  if [ "$PLAIN" = "0" ]; then
++    # 末段（rank3）加 mtp ≈8.4GB，util 0.97 下约差 0.6GB；卸 4GB 留长 prefill 尖峰余量。
++    # 卸载后该 rank 的专家走 host UVA（PCIe 随机读），decode 会变慢，属已知代价。
++    OFFLOAD_RANKS="0,0,0,4"
+   else
+-    # PP6 每段只 6-7 层（末段 5 层 + dspark），实测余量足够 → 全驻留。
+-    # 若加载期 OOM，用 --offload-ranks 0,0,0,0,0,4 给末段腾 4GB。
+     _zeros="0"
+     for _i in $(seq 2 "$PP"); do _zeros="$_zeros,0"; done
+     OFFLOAD_RANKS="$_zeros"
+@@ -262,14 +266,14 @@
+   [ "$_o" -gt "$OFFLOAD_GB" ] 2>/dev/null && OFFLOAD_GB="$_o"
+ done
+ 
+-# ---- 0c. 卡数校验（PP 必须恰好 PP 张）-----------------------------------------
++# ---- 0d. 卡数校验（PP 必须恰好 PP 张）-----------------------------------------
+ IFS=',' read -ra GPU_IDS <<< "$GPUS"
+ if [ "${#GPU_IDS[@]}" -ne "$PP" ]; then
+   die "PP$PP 需要恰好 $PP 张 GPU，当前 --gpus='$GPUS' 给了 ${#GPU_IDS[@]} 张"
+ fi
+ if ! command -v nvidia-smi >/dev/null 2>&1; then die "未找到 nvidia-smi"; fi
+ 
+-# ---- 0d. PCIe 链路表（rank 顺序 = --gpus 顺序）---------------------------------
++# ---- 0e. PCIe 链路表（rank 顺序 = --gpus 顺序）---------------------------------
+ declare -a LINK_G LINK_W
+ for _i in "${!GPU_IDS[@]}"; do
+   _g="${GPU_IDS[$_i]}"
+@@ -341,7 +345,7 @@
+ for _i in "${!GPU_IDS[@]}"; do
+   if ! nvidia-smi --query-gpu=index --format=csv,noheader -i "${GPU_IDS[$_i]}" >/dev/null 2>&1; then
+     if [ "$DRY" = "1" ]; then
+-      log "[dry-run] GPU ${GPU_IDS[$_i]} 查询失败（PP6 需要 6 张卡）"
++      log "[dry-run] GPU ${GPU_IDS[$_i]} 查询失败"
+     else
+       die "GPU ${GPU_IDS[$_i]} 不存在或不可查询（PP$PP 需要 $PP 张卡）"
+     fi
+@@ -360,31 +364,45 @@
+   echo "——————————————————————————————————————————————————————————————————————"
+   echo "  GPU ${GPU_IDS[*]} 中有卡显存已被占用:${BUSY}"
+   echo "  PP$PP 需要这 $PP 张卡都基本空闲，否则会 OOM。默认【不代劳终止任何进程】。"
+-  echo "  请先手动停止占用卡片的旧实例（如 GPU 0-4 上的旧 v41 实例）后重试；"
++  echo "  请先手动停止占用卡片的旧实例（如线上 8000 的 dsv41-flash）后重试；"
+   echo "  确认无误可加 --force（仅清理本端口 $PORT 的旧 vllm 实例）。"
+   echo "——————————————————————————————————————————————————————————————————————"
+   [ "$FORCE" = "1" ] || exit 1
+ fi
+ 
+ # ---- 1b. 清 page cache（消除加载期 direct reclaim 干扰）------------------------
+-# 6 个 rank 并行加载 + 两个 engram rank 各 94GB 冷读会把 ~500GB 内存逼到上限，
+-# 内核 direct reclaim 反复回收刚读入的页（实测 PSI full 3.9%、有效读速掉到
+-# ~60MB/s，单卡 engram 加载 30 分钟+）。启动前清掉无用缓存可显著缓解。
+-# 需要免密 sudo，不可用则跳过（不影响启动，只是可能慢）。
+-if [ "$DRY" = "0" ]; then
+-  if sudo -n sh -c 'echo 1 > /proc/sys/vm/drop_caches' 2>/dev/null; then
++# 4 个 rank 并行加载 + 两个 engram rank 各 94GB 冷读，本机只有 251GiB 内存，
++# 内核 direct reclaim 会反复回收刚读入的页（作者实测有效读速掉到 ~60MB/s）。
++# 需要 sudo（免密或 ~/.console-sudo），不可用则跳过（不影响启动，只是可能慢）。
++if [ "$DRY" = "0" ] && [ "$DROP_CACHE" = "1" ]; then
++  if _sudo sh -c 'echo 1 > /proc/sys/vm/drop_caches' 2>/dev/null; then
+     log "已清理 page cache（减少加载期内存回收干扰）"
+   else
+-    log "跳过 page cache 清理（sudo 不可用）"
++    log "跳过 page cache 清理（sudo 不可用，用 --no-drop-cache 静默）"
+   fi
+ fi
+ 
+ # ---- 2. 环境 -------------------------------------------------------------------
+ if [ "$DRY" = "0" ]; then
+-  source /home/sean/miniconda3/etc/profile.d/conda.sh
+-  conda activate "$ENV_NAME"
++  if [ -f "$VLLM_VENV/bin/activate" ]; then
++    # shellcheck disable=SC1091
++    . "$VLLM_VENV/bin/activate"
++  elif [ -f "$CONDA_ROOT/etc/profile.d/conda.sh" ]; then
++    # shellcheck disable=SC1091
++    . "$CONDA_ROOT/etc/profile.d/conda.sh"
++    conda activate "$ENV_NAME"
++  else
++    die "找不到 Python 环境：$VLLM_VENV 不存在且 $CONDA_ROOT 无 conda。先按 fork 说明编译，或 --venv 指定。"
++  fi
+   cd "$VLLM_ROOT"     # 必须 cd 到 repo 根，避免父目录 vllm/ 命名空间包遮蔽
+-  python -c "import vllm" >/dev/null 2>&1 || die "env $ENV_NAME 中 import vllm 失败，请先完成编译（见 build_vllm_v41.sh）"
++  python -c "import vllm" >/dev/null 2>&1 || die "环境里 import vllm 失败（VLLM_ROOT=$VLLM_ROOT），请先完成 fork 编译/安装"
++  python - <<'PY' || die "当前 vllm 不是带影子源层的 fork（缺 deepseek_v4_1.shadow_source），装错版本了"
++import importlib, sys
++try:
++    importlib.import_module("vllm.models.deepseek_v4_1.shadow_source")
++except Exception:
++    sys.exit(1)
++PY
+ fi
+ 
+ # ---- 3. 环境变量 ----------------------------------------------------------------
+@@ -394,19 +412,21 @@
+ export HF_HUB_OFFLINE=1
+ export NCCL_ALGO=Ring
+ export NCCL_PROTO=Simple
+-# 170HX P2P 异常：默认禁用 P2P（--nccl-p2p 恢复）
++# 170HX P2P：默认禁用（作者结论）；本机数据通路 13.4GB/s 正常，--nccl-p2p 可 A/B
+ if [ "$NCCL_P2P" = "1" ]; then export NCCL_P2P_DISABLE=0; else export NCCL_P2P_DISABLE=1; fi
+ # 稀疏 indexer 的 logits 临时张量上限（默认 512MB）。全驻留下显存余量小，
+ # 长序列 prefill 的 chunk logits 会 OOM；128MB 让 chunk 切得更细（稍慢但稳）。
+ export VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=128
+ # 全驻留显存临界（加载期 20MB 分配曾差 1MB 碎片 OOM），开可扩展段消除碎片
+ export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+-export CUDA_HOME=/usr/local/cuda
+-export PATH=/usr/local/cuda/bin:$PATH
+-# PP 切分（影子模式下均分合法；--legacy-offload 退回 2,6,6,6,20）
++export CUDA_HOME="${CUDA_HOME:-/usr/local/cuda}"
++export PATH="$CUDA_HOME/bin:$PATH"
++# PP 切分（影子模式下均分合法；本机不再提供 2,6,6,6,20 legacy 模式）
+ export VLLM_PP_LAYER_PARTITION="$PP_PARTITION"
+-# 每 rank 专家卸载预算（Gen2 + repack 峰校准，见 OFFLOAD_RANKS 注释），必须 PP 个值
++# 每 rank 专家卸载预算，必须 PP 个值
+ export VLLM_CPU_OFFLOAD_GB_PER_RANK="$OFFLOAD_RANKS"
++# engram 表精确尺寸 pinned（作者实测省 75GiB 主机内存；本机 251GiB 更需要）
++export VLLM_ENGRAM_EXACT_PIN="${VLLM_ENGRAM_EXACT_PIN:-1}"
+ 
+ # ---- 4. 清理本端口旧实例（仅 --force）-----------------------------------------
+ if [ "$FORCE" = "1" ] && [ "$DRY" = "0" ]; then
+@@ -428,14 +448,19 @@
+ if [ "$PLAIN" = "1" ]; then
+   SPEC_DESC="(无投机)"
+ else
+-  SPEC_DESC="+ DSpark(x5)"
++  SPEC_DESC="+ DSpark(x$NUM_SPEC_TOKENS)"
+ fi
+ 
++# API key：优先环境变量，其次线上 recipe 的 .env；都没有就不加 --api-key（仅内网测试）
++if [ -z "$API_KEY" ] && [ -r "$RECIPE_ENV" ]; then
++  API_KEY=$(grep -m1 -aE '^API_KEY=' "$RECIPE_ENV" 2>/dev/null | cut -d= -f2- || true)
++fi
++
+ mkdir -p "$LOG_DIR"
+ LOG_FILE="$LOG_DIR/vllm_v41_pp${PP}_$(date +%Y%m%d_%H%M%S).log"
+ 
+ log "启动 DeepSeek-V4.1-Flash  PP${PP}($PP_PARTITION·$MODE_DESC) $SPEC_DESC  GPU=${GPU_IDS[*]}  端口=$PORT  maxlen=$MAXLEN  gpu-util=$GPU_UTIL  专家offload=${OFFLOAD_RANKS}GB/rank"
+-log "engram cpu_offload=ON(ngram→内存)  cudagraph=$([ "$PIECEWISE" = 1 ] && echo PIECEWISE || echo FULL_AND_PIECEWISE)  日志=$LOG_FILE"
++log "模型=$MODEL_DIR  engram cpu_offload=ON(ngram→内存)  cudagraph=$([ "$PIECEWISE" = 1 ] && echo PIECEWISE || echo FULL_AND_PIECEWISE)  日志=$LOG_FILE"
+ 
+ CMD=(
+   vllm serve "$MODEL_DIR"
+@@ -462,17 +487,28 @@
+   --compilation-config "$COMPILE_CFG"
+   --tokenizer-mode deepseek_v41
+   --enable-auto-tool-choice --tool-call-parser deepseek_v41 --reasoning-parser deepseek_v41
+-  --api-key "$API_KEY"
+ )
++[ -n "$API_KEY" ] && CMD+=( --api-key "$API_KEY" )
+ [ "$EAGER" = "1" ] && CMD+=( --enforce-eager )
+ if [ "$LONG_PREFILL" != "0" ]; then CMD+=( --long-prefill-token-threshold "$LONG_PREFILL" ); fi
+ [ "$PLAIN" = "0" ] && CMD+=( --speculative-config "{\"method\":\"dspark\",\"num_speculative_tokens\":$NUM_SPEC_TOKENS,\"use_local_argmax_reduction\":true}" )
+ 
+ if [ "$DRY" = "1" ]; then
++  echo "MODEL_DIR=$MODEL_DIR"
++  echo "VLLM_ROOT=$VLLM_ROOT"
++  echo "VLLM_VENV=$VLLM_VENV"
+   echo "VLLM_PP_LAYER_PARTITION=$PP_PARTITION"
+   echo "VLLM_CPU_OFFLOAD_GB_PER_RANK=$OFFLOAD_RANKS"
+   echo "CUDA_VISIBLE_DEVICES=$GPUS"
+-  printf ' %q' "${CMD[@]}"; echo
++  echo "API_KEY=$([ -n "$API_KEY" ] && echo '(已设置，命令行按 *** 显示)' || echo '(空，不加 --api-key)')"
++  # dry-run 打印时把 key 脱敏，避免密钥进日志/截图
++  _disp=(); _mask=0
++  for _a in "${CMD[@]}"; do
++    if [ "$_mask" = "1" ]; then _disp+=("***"); _mask=0; continue; fi
++    if [ "$_a" = "--api-key" ]; then _disp+=("$_a"); _mask=1; continue; fi
++    _disp+=("$_a")
++  done
++  printf ' %q' "${_disp[@]}"; echo
+   exit 0
+ fi
+ 

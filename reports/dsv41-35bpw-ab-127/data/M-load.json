@@ -1,0 +1,74 @@
+[
+ {
+  "wave": 1,
+  "wall": 2.75,
+  "ok": 4,
+  "tokens": 512,
+  "agg_tps": 186.0,
+  "ttft_max": 1.52,
+  "decode_min": 85.1
+ },
+ {
+  "wave": 2,
+  "wall": 2.0,
+  "ok": 4,
+  "tokens": 512,
+  "agg_tps": 255.9,
+  "ttft_max": 0.71,
+  "decode_min": 78.9
+ },
+ {
+  "wave": 3,
+  "wall": 1.95,
+  "ok": 4,
+  "tokens": 512,
+  "agg_tps": 262.4,
+  "ttft_max": 0.67,
+  "decode_min": 78.7
+ },
+ {
+  "wave": 4,
+  "wall": 1.95,
+  "ok": 4,
+  "tokens": 512,
+  "agg_tps": 262.1,
+  "ttft_max": 0.67,
+  "decode_min": 78.6
+ },
+ {
+  "wave": 5,
+  "wall": 2.06,
+  "ok": 4,
+  "tokens": 512,
+  "agg_tps": 248.5,
+  "ttft_max": 0.77,
+  "decode_min": 74.4
+ },
+ {
+  "wave": 6,
+  "wall": 1.97,
+  "ok": 4,
+  "tokens": 512,
+  "agg_tps": 260.0,
+  "ttft_max": 0.68,
+  "decode_min": 77.1
+ },
+ {
+  "wave": 7,
+  "wall": 1.94,
+  "ok": 4,
+  "tokens": 512,
+  "agg_tps": 263.5,
+  "ttft_max": 0.66,
+  "decode_min": 78.4
+ },
+ {
+  "wave": 8,
+  "wall": 1.97,
+  "ok": 4,
+  "tokens": 512,
+  "agg_tps": 259.7,
+  "ttft_max": 0.67,
+  "decode_min": 77.4
+ }
+]

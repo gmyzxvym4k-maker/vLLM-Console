@@ -1,0 +1,114 @@
+{
+ "ppl": [
+  {
+   "corpus": "code",
+   "ppl_a": 3.5010666271635418,
+   "ppl_b": 3.489160693967349,
+   "delta_ppl": -0.01190593319619282,
+   "delta_pct": -0.3400658846026774,
+   "windows_better": 14,
+   "windows": 24,
+   "paired_mean_delta": -0.012128061072937846,
+   "paired_stdev": 0.02652716853972476,
+   "tokens": 54939
+  },
+  {
+   "corpus": "prose",
+   "ppl_a": 7.764483053158341,
+   "ppl_b": 7.697174576950191,
+   "delta_ppl": -0.06730847620814995,
+   "delta_pct": -0.8668764648893275,
+   "windows_better": 21,
+   "windows": 22,
+   "paired_mean_delta": -0.07138528136364876,
+   "paired_stdev": 0.05865259261748161,
+   "tokens": 69626
+  }
+ ],
+ "perf": [
+  {
+   "chars": 2000,
+   "metric": "decode_tok_s",
+   "a": 158.745,
+   "b": 104.85,
+   "delta_pct": -33.9506756118303
+  },
+  {
+   "chars": 2000,
+   "metric": "ttft_s",
+   "a": 0.282,
+   "b": 0.279,
+   "delta_pct": -1.0638297872340239
+  },
+  {
+   "chars": 2000,
+   "metric": "prefill_tok_s",
+   "a": 4374.1,
+   "b": 4418.3,
+   "delta_pct": 1.0104935872522305
+  },
+  {
+   "chars": 12000,
+   "metric": "decode_tok_s",
+   "a": 175.57999999999998,
+   "b": 113.935,
+   "delta_pct": -35.1093518623989
+  },
+  {
+   "chars": 12000,
+   "metric": "ttft_s",
+   "a": 0.306,
+   "b": 0.351,
+   "delta_pct": 14.705882352941172
+  },
+  {
+   "chars": 12000,
+   "metric": "prefill_tok_s",
+   "a": 23388.8,
+   "b": 20362.4,
+   "delta_pct": -12.93952661102749
+  },
+  {
+   "chars": 48000,
+   "metric": "decode_tok_s",
+   "a": 156.965,
+   "b": 110.005,
+   "delta_pct": -29.91749753129679
+  },
+  {
+   "chars": 48000,
+   "metric": "ttft_s",
+   "a": 0.436,
+   "b": 0.399,
+   "delta_pct": -8.486238532110086
+  },
+  {
+   "chars": 48000,
+   "metric": "prefill_tok_s",
+   "a": 65249.1,
+   "b": 71437.5,
+   "delta_pct": 9.484268748534465
+  },
+  {
+   "case": "concurrency6",
+   "metric": "aggregate_tok_s",
+   "a": 190.67,
+   "b": 135.46,
+   "delta_pct": -28.955787486232747
+  },
+  {
+   "case": "concurrency6",
+   "metric": "ttft_max_s",
+   "a": 1.38,
+   "b": 1.523,
+   "delta_pct": 10.362318840579713
+  },
+  {
+   "case": "concurrency6",
+   "metric": "decode_min_tok_s",
+   "a": 55.6,
+   "b": 39.71,
+   "delta_pct": -28.579136690647484
+  }
+ ]
+}

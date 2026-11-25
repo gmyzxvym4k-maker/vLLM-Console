@@ -212,6 +212,23 @@
 - **已算量的计时锚**：预填充行要用「首次观察到处于 prefill 的时刻」当锚，不能用「自请求出生起算」——后者含排队几十秒，分摊速率 × 排队时长直接顶到总量，进度条一开就 100%（并发场景尤甚）。
 - **回归写法**：`computeConcurrencyDetails` / `buildSglangActiveRequests` 能从 server.js 整段切进 vm，喂合成 metrics + 合成 live 流跑真函数（新 `tests/prefill-total.test.js` 8/0）；配变异自测：把总量改回 `rt.lastPrefillUncached || avgUncachedTokens` → 立刻 2 条红。页面侧只断言前端渲染语义（分母/宽度/tooltip/`≈`），后端口径必须由这种跑真函数的集成测试守。
 
+### 14i. 「调用方 IP」整页停摆：数据源判据把 docker 排除在外的后遗症（11-25，已上线）
+
+**症状**：标签页照常刷新时间戳、黄条挂「引擎访问日志暂不可读（docker），当前仅统计经控制台代理的调用」，但**所有 IP 的 lastSeen 冻结在引擎容器化那一天**（本例 11-22 17:28），之后无论谁调用模型都不再出现。
+
+**根因链**（两条独立失效叠加，缺一不可）：
+1. 10-27 首版设计时引擎还是 chroot 脚本栈，日志是**文件**；`cipLogFile()` 为防止陈年日志冒充当前数据，显式写了 `if (s && s.file && !s.docker && !s.tty && !s.fallback)` —— docker 源直接返回 null，`cipTick()` 第一行就 `return`，**零采集且零报错**。
+2. 11-10 生产引擎换成 docker 容器（dsv41 系列，`NetworkMode=host`）后，`getVllmLogSource()` 一直返回 `{docker: <cid>}` → 上述条件恒不成立 → 功能进入永久盲区。这又是 09-27「换栈后按旧栈写死的判据静默失配」的第 N 次复现。
+
+**修法**（[cip-docker-1125]，server.js client-ips 模块 + static/client-ips.html）：
+- `cipLogFile()` 放行 docker，返回 `docker:<cid>`；`cipTick()` 加 docker 分支，走 `docker logs --timestamps --since <ISO> --tail N <cid>` 增量。
+- **三个必须处理的差异**：① 没有文件 offset → 用「上次已处理最大时间戳 −2s」作 `--since` 回看边界 + `seen` 指纹去重（裁剪保留最近 6000 条，远大于 2s 窗口内行数）；② 行首自带 RFC3339（容器时区 UTC）→ 必须 `Date.parse`（可直接吃 Z 后缀），**严禁当本地时间解析**（11-11 crash-watch 踩过同一个坑，差 8 小时）；此时间戳还是真实时间，比文件源的「轮询观测时刻 ±3s」更准，lastSeen 直接用它；③ 容器访问日志走 **stderr** → 子进程必须合并 stdout+stderr（vllm-logs 接口同款坑）。
+- 首拍（新 cid）回填最近 30 分钟：时间戳是真实值，`active` 判定不会被陈年日志骗，不需要像文件源那样标「历史」。容器重建（cid 变）时 docker logs 失败，连续 2 次即丢弃 30s 源缓存重新解析，不会粘在旧容器上。
+- 子进程走「定时器直接结算 + SIGKILL 放弃等待」的异步形态并单飞（09-20/10-07 铁律）；实测一次 `docker logs --since 2min` 36ms，3s 一拍无压力。
+- 前端黄条判据从 `logKind !== 'file'` 改为后端透传的 **`logParsable`**（docker 现在可解析），否则数据好了黄条还挂着。
+
+**判障口径（通用）**：这类"页面在转但数字不动"的故障，第一步永远 `curl /v1/internal/client-ips` 看 `meta.logKind` / `meta.logParsable` / `meta.logFile`，第二步把 `lastSeen` 换算成本地时间与"引擎换栈/容器重建"的时间点比对——冻结时刻恰好等于某个架构变更时刻，就去找那个变更引入的**排除条件**，别在归属地解析、前端渲染上打转。
+
 ### 15. chroot 搭建的琐碎坑
 
 - bind mount 设备节点要用 **by-id 路径**（`/dev/disk/by-id/...`），裸 `/dev/nvmeXnY` 重启后可能换位（`start-flash-next-w4a16.sh.bak-byid-0919` 即修复前）。

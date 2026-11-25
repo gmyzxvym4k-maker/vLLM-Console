@@ -131,11 +131,15 @@ tr.drow td{background:#fbfcfe;font-size:12px;color:var(--tx2);padding:8px 14px 1
     document.getElementById('kPub').textContent = n(t.publicN);
     document.getElementById('kUniq').textContent = n(t.unique);
     document.getElementById('kWin').textContent = d.windowSec || 60;
+    var srcName = m.logFile ? (m.logFile.indexOf('docker:') === 0 ? 'docker 容器 ' + m.logFile.slice(7, 19) : m.logFile.split('/').pop()) : '--';
     document.getElementById('ts').textContent = '更新 ' + new Date(d.now || Date.now()).toLocaleTimeString('zh-CN', { hour12: false })
-      + ' · 日志源 ' + (m.logFile ? m.logFile.split('/').pop() : '--');
+      + ' · 日志源 ' + srcName;
     var warn = [];
     if (err) warn.push('取数失败（' + esc(err) + '），显示上次快照');
-    if (m.logKind && m.logKind !== 'file') warn.push('引擎访问日志暂不可读（' + esc(String(m.logKind)) + '），当前仅统计经控制台代理的调用');
+    // [cip-docker-1125] docker 源本版起可解析：判据用后端 logParsable，不再拿 logKind!=='file'
+    // （旧逻辑会让容器引擎永远挂「日志不可读」黄条，哪怕数据是好的）。旧后端无该字段时按旧口径回落。
+    var parsable = (m.logParsable === undefined) ? (m.logKind === 'file') : !!m.logParsable;
+    if (m.logKind && m.logKind !== 'file' && !parsable) warn.push('引擎访问日志暂不可读（' + esc(String(m.logKind)) + '），当前仅统计经控制台代理的调用');
     setErr(warn.join(' · '));
     renderTable();
   }

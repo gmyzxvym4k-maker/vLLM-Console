@@ -13558,8 +13558,11 @@ if (!global.__gpuEccTimer) {
 // 数据源（两路合并）：
 //  ① 引擎访问日志增量 tail（uvicorn 行 `INFO:  IP:port - "POST /v1/chat/completions HTTP/1.1" 200 OK`）：
 //    覆盖所有直连引擎端口（18420 等）的调用方。日志文件跟随 getVllmLogSource() 的 argv/fd 判据链
-//    （10-05 铁律），结果缓存 30s——该函数全量扫 /proc，禁止每拍调用；fallback/docker/tty 来源不解析
-//    （陈年日志冒充当前数据是 09-27/10-05 的老坑，宁缺毋假，meta.logKind 透传给前端黄条明示）。
+//    （10-05 铁律），结果缓存 30s——该函数全量扫 /proc，禁止每拍调用；fallback/tty 来源不解析
+//    （陈年日志冒充当前数据是 09-27/10-05 的老坑，宁缺毋假，meta.logKind/logParsable 透传给前端黄条明示）。
+//    [cip-docker-1125] 容器引擎（docker 源）自本版起**可解析**：走 docker logs --timestamps --since 增量
+//    （容器 host 网络不做 SNAT，源 IP 是真实调用方；行首 RFC3339 即真实时间戳）。
+//    10-27 首版把 docker 整个排除，故 11-10 引擎容器化后本功能静默停摆——判障第一条永远是看 meta.logKind。
 //    uvicorn 行无逐行时间戳 → lastSeen 以控制台观测时刻打点（精度=轮询周期 3s）；
 //    首次运行且无历史时从日志尾部 ≤4MB 回填计数（回填条目 lastSeen=null，前端标「历史」）。
 //  ② 控制台 /v1 代理入口：引擎侧只会看到 127.0.0.1，故在代理入口记录真实客户端 IP（XFF 优先），
@@ -13574,7 +13577,9 @@ if (!global.__gpuEccTimer) {
 //    maxIps:800, geoEnabled:true}。
 // API：GET /v1/internal/client-ips（快照）、POST .../cmd {action:'clear'|'save',...}
 //    （POST 自动受 console-auth 口令拦截，与其它写接口同规）。日志前缀 [client-ips]。
-// 铁律合规：不起子进程；日志读取为 ≤1MB/拍的小容量同步读（仅文件增长时，与日志面板同形态）；
+// 铁律合规：文件源日志读取为 ≤1MB/拍的小容量同步读（仅文件增长时，与日志面板同形态）；
+//    docker 源每拍一个 docker logs 子进程（实测 36ms），走「定时器直接结算+SIGKILL 放弃等待」
+//    的异步形态并单飞串行化，D 状态下也不会挂住事件循环；
 //    归属地 fetch 自建 AbortController+定时器结算，失败只退避不连坐。
 const CIP_STATE_PATH = path.join(__dirname, 'client-ips-state.json');
 const CIP_GEO_PATH = path.join(__dirname, 'client-ips-geo.json');
@@ -13698,7 +13703,12 @@ function cipLogFile() {
   try {
     const s = getVllmLogSource();
     cipLastSrc = s || null;
-    if (s && s.file && !s.docker && !s.tty && !s.fallback) f = s.file;
+    // [cip-docker-1125] 容器化引擎（network=host）的访问日志只在 docker daemon 里，
+    // 10-27 首版把 docker 源整个排除 → 引擎换 docker 后采集静默停摆（本机 11-10 起）。
+    // 容器 host 网络不做 SNAT，日志里的源 IP 就是真实调用方；docker logs --timestamps
+    // 还自带纳秒级真实时间戳（比文件源的「轮询观测时刻」更准），故按 cid 走 docker 增量。
+    if (s && s.file && s.docker) f = 'docker:' + s.docker;
+    else if (s && s.file && !s.tty && !s.fallback) f = s.file;
   } catch (e) { cipLastSrc = null; }
   cipTail.src = f;
   return f;
@@ -13723,10 +13733,84 @@ function cipSeed(file, size) {
     for (const ln of lines) if (ln.indexOf(' - "') > 0) cipIngestLine(ln, 0);
   } catch (e) {} finally { if (fd != null) { try { fs.closeSync(fd); } catch (e) {} } }
 }
+// ---- [cip-docker-1125] 容器引擎访问日志增量（docker logs --timestamps --since）----
+// 与文件源的三点差异，实现上必须各自处理：
+//  · 没有文件 offset 可续读 → 用「上次已处理的最大时间戳 −2s」作 --since 回看边界，靠 seen 指纹去重；
+//  · 行首自带 RFC3339（容器时区 UTC）→ 用 Date.parse 得真实 epoch（11-11 crash-watch 的时区坑同源，
+//    严禁把它当本地时间解析），并按真实时间打 lastSeen，比文件源更准；
+//  · 容器输出（uvicorn 日志）走 stderr → 必须合并 stdout+stderr（vllm-logs 接口同款坑）。
+// 铁律：子进程一律「定时器直接结算 + SIGKILL 放弃等待」，绝不靠 close 事件（09-20/10-07 教训）。
+const cipDocker = { cid: null, since: 0, seen: new Map(), busy: false, fails: 0 };
+function cipDockerCollect(cid, sinceIso, tailN) {
+  return new Promise((resolve) => {
+    let proc;
+    try { proc = spawn('docker', ['logs', '--timestamps', '--since', sinceIso, '--tail', String(tailN), cid], { stdio: ['ignore', 'pipe', 'pipe'] }); }
+    catch (e) { resolve(null); return; }
+    let out = '';
+    let done = false;
+    const finish = (v) => {
+      if (done) return;
+      done = true;
+      clearTimeout(t);
+      try { proc.kill('SIGKILL'); } catch (e) {}
+      resolve(v);
+    };
+    const t = setTimeout(() => finish(null), 8000);
+    const push = (d) => { if (out.length < 8 * 1024 * 1024) out += d; };
+    try { proc.stdout.on('data', push); } catch (e) {}
+    try { proc.stderr.on('data', push); } catch (e) {}
+    proc.on('error', () => finish(null));
+    proc.on('close', (code) => finish(code === 0 ? out : (out || null)));
+  });
+}
+const CIP_DOCKER_TS_RE = /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z)\s+(.*)$/;
+function cipDockerTick(cid, first) {
+  cipDocker.busy = true;
+  // 首拍（新 cid）回填最近 30 分钟：时间戳是真实值，active/lastSeen 不会被陈年日志骗；
+  // 后续拍从「上次最大 ts −2s」续读（覆盖同秒边界），重复行由 seen 指纹挡掉。
+  const sinceMs = first ? Date.now() - 30 * 60000 : Math.max(0, (cipDocker.since || Date.now()) - 2000);
+  cipDockerCollect(cid, new Date(sinceMs).toISOString(), first ? 8000 : 4000).then((out) => {
+    cipDocker.busy = false;
+    if (out == null) {
+      cipDocker.fails = (cipDocker.fails || 0) + 1;
+      // 容器重建（cid 失效）会让 docker logs 失败：连续 2 次即丢掉 30s 源缓存，下拍重新解析新 cid
+      if (cipDocker.fails >= 2) { cipTail.src = null; cipTail.srcAt = 0; cipDocker.cid = null; }
+      return;
+    }
+    cipDocker.fails = 0;
+    let maxTs = cipDocker.since || 0;
+    for (const ln of out.split('\n')) {
+      if (ln.indexOf(' - "') < 0) continue;
+      const m = CIP_DOCKER_TS_RE.exec(ln);
+      if (!m) continue;
+      const ts = Date.parse(m[1]);
+      if (!isFinite(ts)) continue;
+      const body = m[2];
+      const key = m[1] + '|' + body.slice(0, 160);
+      if (cipDocker.seen.has(key)) continue;
+      cipDocker.seen.set(key, ts);
+      if (ts > maxTs) maxTs = ts;
+      cipIngestLine(body, ts);
+    }
+    if (maxTs > (cipDocker.since || 0)) cipDocker.since = maxTs;
+    if (cipDocker.seen.size > 12000) {  // 只留最近 6000 条（远大于 2s 回看窗内的行数）
+      const arr = Array.from(cipDocker.seen.entries()).sort((a, b) => a[1] - b[1]).slice(-6000);
+      cipDocker.seen = new Map(arr);
+    }
+  }).catch(() => { cipDocker.busy = false; });
+}
 function cipTick() {
   cipLoadCfg();
   const src = cipLogFile();
   if (!src) { cipTail.file = null; return; }
+  if (src.slice(0, 7) === 'docker:') {   // [cip-docker-1125] 容器引擎：走 docker logs 增量（异步，不阻塞本拍）
+    const cid = src.slice(7);
+    cipTail.file = src;
+    if (cipDocker.cid !== cid) { cipDocker.cid = cid; cipDocker.since = 0; cipDocker.seen = new Map(); cipDocker.busy = false; cipDocker.fails = 0; }
+    if (cipDocker.busy) return;
+    cipDockerTick(cid, !cipDocker.since);
+    return;
+  }
   let st = null;
   try { st = fs.statSync(src); } catch (e) { return; }
   if (cipTail.file !== src || cipTail.ino !== st.ino) {
@@ -13818,8 +13902,11 @@ function cipStatus() {
   }
   list.sort((a, b) => (b.active - a.active) || ((b.lastSeen || 0) - (a.lastSeen || 0)) || (b.model - a.model) || (b.probe - a.probe));
   const kind = !cipLastSrc ? 'none' : cipLastSrc.docker ? 'docker' : cipLastSrc.tty ? 'tty' : cipLastSrc.fallback ? 'fallback' : cipTail.file ? 'file' : 'none';
+  // logParsable：本版起 docker 源也能解析（[cip-docker-1125]），前端据此决定是否挂「不可读」黄条，
+  // 不再拿 logKind!=='file' 当判据（那样容器引擎会永远误报警）。
+  const logParsable = (kind === 'file') || (kind === 'docker');
   return { ok: true, now, windowSec: cipCfg.activeWindowSec, totals, ips: list, meta: {
-    logFile: cipTail.file || (cipLastSrc && cipLastSrc.file) || null, logKind: kind,
+    logFile: cipTail.file || (cipLastSrc && cipLastSrc.file) || null, logKind: kind, logParsable,
     proxyPending: cipProxyPending, geoPending: cipGeoQueue.size, geoEnabled: cipCfg.geoEnabled,
     seeded: cipTail.seeded, config: cipCfg } };
 }

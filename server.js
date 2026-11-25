@@ -13740,7 +13740,7 @@ function cipSeed(file, size) {
 //    严禁把它当本地时间解析），并按真实时间打 lastSeen，比文件源更准；
 //  · 容器输出（uvicorn 日志）走 stderr → 必须合并 stdout+stderr（vllm-logs 接口同款坑）。
 // 铁律：子进程一律「定时器直接结算 + SIGKILL 放弃等待」，绝不靠 close 事件（09-20/10-07 教训）。
-const cipDocker = { cid: null, since: 0, seen: new Map(), busy: false, fails: 0 };
+const cipDocker = { cid: null, since: 0, seen: new Map(), busy: false, fails: 0, ticked: false, newContainer: false };
 function cipDockerCollect(cid, sinceIso, tailN) {
   return new Promise((resolve) => {
     let proc;
@@ -13764,12 +13764,26 @@ function cipDockerCollect(cid, sinceIso, tailN) {
   });
 }
 const CIP_DOCKER_TS_RE = /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z)\s+(.*)$/;
-function cipDockerTick(cid, first) {
+function cipDockerTick(cid) {
   cipDocker.busy = true;
-  // 首拍（新 cid）回填最近 30 分钟：时间戳是真实值，active/lastSeen 不会被陈年日志骗；
-  // 后续拍从「上次最大 ts −2s」续读（覆盖同秒边界），重复行由 seen 指纹挡掉。
-  const sinceMs = first ? Date.now() - 30 * 60000 : Math.max(0, (cipDocker.since || Date.now()) - 2000);
-  cipDockerCollect(cid, new Date(sinceMs).toISOString(), first ? 8000 : 4000).then((out) => {
+  // first = 本进程对这个 cid 的第一拍（与「游标是否为空」不是一回事：控制台重启后游标非空，
+  // 但本进程仍需要一次「严格大于游标」的续读来避免 docker --since 边界行被重计）。
+  const first = !cipDocker.ticked;
+  cipDocker.ticked = true;
+  const resume = cipDocker.since || 0;
+  // 三种首拍（first 由 cipTick 按「游标是否为空」给出），必须分开，否则重启即双计（11-25 实锤）：
+  //  ① 全新安装/新容器（newContainer，或彻底无历史）→ 回填最近 30 分钟；时间戳是真实值，
+  //     active/lastSeen 不会被陈年日志骗，且新容器日志里没有旧容器的行，重复风险为零。
+  //  ② 控制台重启（有持久化游标 resume>0，cid 未变）→ 从游标续读，绝不回填。
+  //  ③ 有历史但无游标（旧版本 state 升级上来）→ 只取最近 5s，宁少量漏计也不虚增。
+  const backfill = !!(first && (cipDocker.newContainer || !resume));
+  if (cipDocker.newContainer) cipDocker.newContainer = false;
+  const sinceMs = first
+    ? (resume ? resume : (backfill ? Date.now() - 30 * 60000 : Date.now() - 5000))
+    : Math.max(0, resume - 2000);
+  // 续读时严格大于游标：docker --since 的边界行可能被再吐一次，而 seen 指纹在重启后是空的。
+  const minTsExclusive = (first && resume) ? resume : 0;
+  cipDockerCollect(cid, new Date(sinceMs).toISOString(), backfill ? 8000 : 4000).then((out) => {
     cipDocker.busy = false;
     if (out == null) {
       cipDocker.fails = (cipDocker.fails || 0) + 1;
@@ -13785,6 +13799,7 @@ function cipDockerTick(cid, first) {
       if (!m) continue;
       const ts = Date.parse(m[1]);
       if (!isFinite(ts)) continue;
+      if (ts <= minTsExclusive) continue;
       const body = m[2];
       const key = m[1] + '|' + body.slice(0, 160);
       if (cipDocker.seen.has(key)) continue;
@@ -13806,9 +13821,9 @@ function cipTick() {
   if (src.slice(0, 7) === 'docker:') {   // [cip-docker-1125] 容器引擎：走 docker logs 增量（异步，不阻塞本拍）
     const cid = src.slice(7);
     cipTail.file = src;
-    if (cipDocker.cid !== cid) { cipDocker.cid = cid; cipDocker.since = 0; cipDocker.seen = new Map(); cipDocker.busy = false; cipDocker.fails = 0; }
+    if (cipDocker.cid !== cid) { cipDocker.cid = cid; cipDocker.since = 0; cipDocker.seen = new Map(); cipDocker.busy = false; cipDocker.fails = 0; cipDocker.newContainer = true; cipDocker.ticked = false; }
     if (cipDocker.busy) return;
-    cipDockerTick(cid, !cipDocker.since);
+    cipDockerTick(cid);
     return;
   }
   let st = null;
@@ -13922,7 +13937,11 @@ function cipPrune() {
 function cipSaveState() {
   try {
     const tmp = CIP_STATE_PATH + '.tmp';
-    fs.writeFileSync(tmp, JSON.stringify({ savedAt: Date.now(), seeded: cipTail.seeded, entries: Array.from(cipMap.values()) }));
+    fs.writeFileSync(tmp, JSON.stringify({ savedAt: Date.now(), seeded: cipTail.seeded,
+      // [cip-docker-1125] 续读游标必须跟计数一起落盘：否则每次重启都会把最近 30 分钟重新回填一遍
+      // （11-25 实测：两次部署重启后公网 IP 的 model 计数直接从 17 虚增到 34）。
+      dockerSince: cipDocker.since || 0, dockerCid: cipDocker.cid || null,
+      entries: Array.from(cipMap.values()) }));
     fs.renameSync(tmp, CIP_STATE_PATH);
   } catch (e) {}
 }
@@ -13943,7 +13962,10 @@ function cipLoadState() {
       });
     }
     cipTail.seeded = !!j.seeded;
+    cipDocker.since = (typeof j.dockerSince === 'number' && j.dockerSince > 0) ? j.dockerSince : 0;
+    cipDocker.cid = j.dockerCid || null;   // 与当前 cid 比对：一致=重启续读，不一致=容器重建、游标作废
     console.log('[client-ips] 恢复历史统计 ' + cipMap.size + ' 个 IP');
+    if (cipDocker.since) console.log('[client-ips] docker 续读游标 ' + new Date(cipDocker.since).toISOString());
   } catch (e) {}
 }
 function cipLoadGeo() { try { const j = JSON.parse(fs.readFileSync(CIP_GEO_PATH, 'utf8')); if (j && typeof j === 'object') cipGeo = j; } catch (e) {} }
@@ -17723,9 +17745,11 @@ const server = http.createServer(async (req, res) => {
       const ext = path.extname(filePath);
       // 09-20：静态资源加 ETag/304（tailwind.js 407KB 命中 304 即零传输）；
       // 缓存 10 分钟平衡更新时效（改动后最多 10 分钟生效，强刷立即生效）
+      // 11-25：**页面（.html）例外**，改 no-cache（仍带 ETag，未变即 304 零传输）。起因：client-ips 修复
+      // 上线后用户刷新页面仍看到旧逻辑（旧页把 docker 源误判「日志不可读」挂黄条），白等 10 分钟。
       const etag = '"' + st.size.toString(36) + '-' + st.mtimeMs.toString(36) + '"';
       if (req.headers['if-none-match'] === etag) { res.writeHead(304); res.end(); return; }
-      res.writeHead(200, { 'Content-Type': MIME_TYPES[ext] || 'application/octet-stream', 'Cache-Control': 'public, max-age=600', 'ETag': etag });
+      res.writeHead(200, { 'Content-Type': MIME_TYPES[ext] || 'application/octet-stream', 'Cache-Control': ext === '.html' ? 'no-cache' : 'public, max-age=600', 'ETag': etag });
       res.end(content);
     } catch (e) {
       res.writeHead(404);

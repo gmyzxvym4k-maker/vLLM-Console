@@ -272,10 +272,13 @@ docker images | grep tep4
 # ── 0) 准备目录
 sudo mkdir -p /media/ll/data/tep4 && cd /media/ll/data/tep4
 
-# ── 1) 取对方 vllm 分支源码（53.5 MB）
+# ── 1) 取上游仓库的两个分支
+#   vllm  分支 = 要覆盖进镜像的 vLLM Python 源码（commit 5470fe0）
 git clone --depth 1 -b vllm https://github.com/canoziia/vllm-cmp170hx.git vllm-src
-#   或：从能访问 github 的机器下载 tarball 再 rsync
-cd vllm-src && git log --oneline -1      # 5470fe0 (main)
+#   main  分支 = native 内核源码 + 补丁 + 构建脚本
+git clone --depth 1 https://github.com/canoziia/vllm-cmp170hx.git repo
+#   若目标机不能直连 GitHub：在能访问的机器上下载 tarball 再 rsync 上机
+(cd vllm-src && git log --oneline -1)   # 5470fe0
 
 # ── 2) 起一个临时容器做编译环境
 docker run -d --name tep4-build --gpus all --ipc=host \

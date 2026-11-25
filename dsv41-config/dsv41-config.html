@@ -48,6 +48,19 @@
   .note.warn{background:var(--orange-bg);color:var(--orange)}
   .note.err{background:var(--red-bg);color:var(--red)}
   .note.ok{background:var(--green-bg);color:var(--green)}
+  .variants{display:grid;grid-template-columns:repeat(auto-fill,minmax(255px,1fr));gap:10px}
+  .variant{border:1px solid var(--border);border-radius:10px;padding:10px 12px;background:var(--inset);display:flex;flex-direction:column;gap:7px}
+  .variant.cur{border-color:var(--accent);box-shadow:0 0 0 2px var(--accent-bg)}
+  .variant h3{font-size:13px;font-weight:700;display:flex;align-items:center;gap:6px}
+  .variant .tag{font-size:10px;font-weight:600;padding:1px 7px;border-radius:9px;background:var(--accent-bg);color:var(--accent)}
+  .variant .tag.run{background:var(--green-bg);color:var(--green)}
+  .variant .tag.miss{background:var(--red-bg);color:var(--red)}
+  .variant .bits{font-size:11px;color:var(--text2)}
+  .variant .nums{display:grid;grid-template-columns:1fr 1fr;gap:3px 8px;font-size:11px;color:var(--text3);font-variant-numeric:tabular-nums}
+  .variant .nums b{color:var(--text);font-weight:600}
+  .variant .note2{font-size:11px;color:var(--text3);line-height:1.5}
+  .variant .row{display:flex;gap:7px;align-items:center;margin-top:auto}
+  .variant button{flex:1}
   .kpis{display:grid;grid-template-columns:repeat(auto-fill,minmax(155px,1fr));gap:9px}
   .kpi{background:var(--inset);border:1px solid var(--border);border-radius:9px;padding:9px 11px;min-height:64px}
   .kpi .l{font-size:11px;color:var(--text3);margin-bottom:3px}
@@ -92,7 +105,7 @@
 <div class="head">
   <h1><i></i>DSV4.1-Flash 专属配置</h1>
   <span class="sub">DeepSeek-V4.1-Flash · 4× CMP 170HX · Docker recipe</span>
-  <span class="sub" id="buildTag" title="页面构建标记，用于确认浏览器加载的是最新版本">build 1116-1345</span>
+  <span class="sub" id="buildTag" title="页面构建标记，用于确认浏览器加载的是最新版本">build 1122-1310</span>
   <span class="spacer"></span>
   <span id="svcBadge" class="badge gray">检测中…</span>
   <button onclick="load(true)">刷新</button>
@@ -110,6 +123,16 @@
     <span class="grow"></span>
     <span class="sub" id="svcHint">—</span>
   </div>
+</div>
+
+<div class="card" id="variantCard">
+  <h2>权重变体 <span class="hint">专家量化档位 · 切换 = 改写 pin + 重建 hybrid + 冷启（约 7 分钟）</span></h2>
+  <div class="note info" style="margin-bottom:10px">
+    各项数值是本机实测（4×CMP 170HX @ 81920 MiB、MAX_SEQS=4、1M 上下文）。
+    切换只换专家/草稿层量化，非专家权重始终来自官方 FP8 checkpoint。
+  </div>
+  <div id="variantBody" class="sub">加载中…</div>
+  <div id="variantHint" class="sub" style="margin-top:8px">—</div>
 </div>
 
 <div class="card">
@@ -340,8 +363,100 @@ async function load(silent){
     renderBackups(d.backups||[]);
     renderApply(d.apply||{});
     renderDefault(d.defaults||{});
+    try{ renderVariants(await api('/api/variants')); }catch(e){ $('variantHint').textContent = '变体列表读取失败：'+e.message; }
     if(!silent) msg('','');
   }catch(e){ msg('读取配置失败：'+esc(e.message),'err'); }
+}
+
+let variantData = null;
+
+function renderVariants(d){
+  variantData = d || {};
+  const list = (d && d.variants) || [];
+  if(!list.length){ $('variantBody').textContent = '—'; return; }
+  const cur = (d.current || '');
+  const html = '<div class="variants">' + list.map(v=>{
+    const tags = [];
+    if(v.key === cur) tags.push('<span class="tag">当前 pin</span>');
+    if(v.default) tags.push('<span class="tag run">默认</span>');
+    if(!v.ready) tags.push('<span class="tag miss">权重缺失</span>');
+    const dis = !v.ready ? 'disabled' : '';
+    const curNote = v.current ? '已在用' : '切换';
+    return '<div class="variant'+(v.current?' cur':'')+'">'
+      + '<h3>'+esc(v.label)+tags.join('')+'</h3>'
+      + '<div class="bits">'+esc(v.bits)+'</div>'
+      + '<div class="nums">'
+      + '<div>权重 <b>'+esc(v.weights_gib)+'</b> GiB</div>'
+      + '<div>KV <b>'+esc(v.kv_ratio)+'×</b> /1M</div>'
+      + '<div>ppl code <b>'+esc(v.ppl_code)+'</b></div>'
+      + '<div>ppl prose <b>'+esc(v.ppl_prose)+'</b></div>'
+      + '<div>decode <b>'+esc(v.decode)+'</b></div>'
+      + '<div>KV tokens <b>'+esc(v.kv_tokens)+'</b></div>'
+      + '</div>'
+      + '<div class="note2">'+esc(v.note)+'</div>'
+      + '<div class="row"><button class="'+(v.current?'':'primary')+'" '+dis
+      + ' onclick="switchVariant(\''+esc(v.key)+'\')">'+(v.current?curNote:'切换到 '+esc(v.key))+'</button>'
+      + (v.default ? '<button onclick="restoreDefaultVariant()" title="重建并按默认启动项启动">恢复默认</button>'
+                   : '<button onclick="setDefaultVariant(\''+esc(v.key)+'\')" '+dis+'>设为默认</button>')
+      + '</div></div>';
+  }).join('') + '</div>';
+  $('variantBody').innerHTML = html;
+  const sw = d.switching || {};
+  $('variantHint').innerHTML = esc(d.hint || '—')
+    + (sw.phase ? '　·　最近任务：<b>'+esc(sw.phase)+'</b>（'+esc(sw.key||'—')+'）'
+        + (sw.error ? '　错误：'+esc(sw.error) : '') : '')
+    + (d.hybrid_index_gib != null ? '　·　当前 hybrid 索引 '+esc(d.hybrid_index_gib)+' GiB' : '');
+}
+
+async function switchVariant(key){
+  if(!key){ return; }
+  if(!key0()){ msg('切换权重变体需要管理密钥：请先在「管理密钥」输入框填入当前 API Key 再重试。','warn'); $('adminKey').focus(); return; }
+  const v = ((variantData||{}).variants||[]).find(x=>x.key===key) || {};
+  if(!confirm('切换到 '+key+'（'+(v.label||'')+'）？\n\n'
+      + '流程：改写 recipe pin → 从该导出重建 hybrid → 冷启容器，约 7 分钟，期间 API 全部不可用。\n'
+      + '权重：'+ (v.weights_gib||'?') +' GiB，KV 池约 '+(v.kv_ratio||'?')+'× / 1M。\n\n确定切换？')) return;
+  msg('正在切换权重变体到 '+esc(key)+'…进度见下方「任务进度」。','info');
+  applying = true; if(!timer) timer = setInterval(poll, 5000);
+  try{
+    await api('/api/variants', {method:'POST', headers:headers(),
+                                body:JSON.stringify({action:'switch', key:key, restart:true})});
+    await load(true); await poll();
+  }catch(e){
+    applying = false;
+    msg('切换失败：'+esc(e.message),'err');
+    await load(true);
+  }
+}
+
+function key0(){ return key(); }
+
+async function setDefaultVariant(key){
+  if(!key0()){ msg('设为默认需要管理密钥：请先在「管理密钥」输入框填入当前 API Key。','warn'); $('adminKey').focus(); return; }
+  const v = ((variantData||{}).variants||[]).find(x=>x.key===key) || {};
+  if(!confirm('把 '+key+' 设为默认启动项？\n\n只写一条默认记录（logs/variant-default.json），不重建、不重启；'
+      + '以后点「恢复默认」就会切回这一档。\n\n'+(v.label||'')+'：'+(v.bits||'')+'，权重 '+(v.weights_gib||'?')+' GiB')) return;
+  try{
+    const d = await api('/api/variants', {method:'POST', headers:headers(),
+      body:JSON.stringify({action:'set_default', key:key})});
+    msg(esc(d.message || ('已设为默认：'+key)),'ok');
+    await load(true);
+  }catch(e){ msg('设为默认失败：'+esc(e.message),'err'); }
+}
+
+async function restoreDefaultVariant(){
+  if(!key0()){ msg('恢复默认需要管理密钥：请先在「管理密钥」输入框填入当前 API Key。','warn'); $('adminKey').focus(); return; }
+  const dkey = (variantData||{}).default;
+  if(!dkey){ msg('尚未设置默认启动项：先在某个变体卡片上点「设为默认」。','warn'); return; }
+  const cur = (variantData||{}).current;
+  if(dkey === cur && !confirm('当前 pin 已经是默认启动项（'+dkey+'）。仍要重建并按它启动一次？')) return;
+  if(!confirm('恢复默认启动项 '+dkey+'？\n\n会改写 pin、重建 hybrid、冷启容器，约 7 分钟，期间 API 不可用。')) return;
+  msg('正在切回默认启动项 '+esc(dkey)+'…进度见下方「任务进度」。','info');
+  applying = true; if(!timer) timer = setInterval(poll, 5000);
+  try{
+    await api('/api/variants', {method:'POST', headers:headers(),
+      body:JSON.stringify({action:'restore_default'})});
+    await load(true); await poll();
+  }catch(e){ applying = false; msg('恢复默认失败：'+esc(e.message),'err'); await load(true); }
 }
 
 function renderBackups(list){
@@ -608,6 +723,7 @@ async function poll(){
     svcState = rt.container || 'absent';
     syncSvcBtns();
     renderDefault(d.defaults||{});
+    try{ renderVariants(await api('/api/variants')); }catch(e){}
     const pending = d.pending || [];
     $('pendingBox').innerHTML = pending.length
       ? '<div class="diff">⚠ 有 <b>'+pending.length+'</b> 项改动尚未应用：'+pending.map(p=>esc(p.field)+' <b>'+esc(p.running)+'</b> → '+esc(p.saved)).join('；')+'</div>'

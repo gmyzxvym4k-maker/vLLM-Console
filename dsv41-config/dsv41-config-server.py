@@ -74,6 +74,61 @@ EDITABLE = {
     "API_KEY": {"label": "API Key", "kind": "str",
                 "tip": "调用 /v1 接口时 Bearer 后面带的密钥。修改后需重启容器才生效；本管理页的写操作也用它鉴权。"},
 }
+
+# ------------------------------------------------ [variant-1122] weight variants
+# The four measured EXL3 builds of this model. Switching one is: rewrite the
+# recipe pins (prepare.sh / start.sh / docker-compose.yml), rebuild the hybrid
+# link directory from that export, refresh HYBRID_SHA256, then start the
+# container (~7 minutes, API unavailable meanwhile). Metrics below are the
+# measured values on this host (reports/dsv41-35bpw-ab-127), not estimates.
+VARIANTS = [
+    {"key": "29bpw", "label": "2.9bpw · 纯速度",
+     "dir": "DeepSeek-V4.1-Flash-1017-EXL3-2.9bpw",
+     "repo": "LibertAIDAI/DeepSeek-V4.1-Flash-1017-EXL3-2.9bpw",
+     "revision": "c178a01284fc5c0e859d8668cffaac81ca8f4042",
+     "bits": "35 层 3bit + 5 层 2bit · 草稿 4bit",
+     "avg_bits": 2.9, "mtp_bits": 4,
+     "weights_gib": 199.65, "kv_tokens": 5537586, "kv_ratio": 5.28,
+     "decode": "163~176 tok/s", "ppl_code": 3.5011, "ppl_prose": 7.7645,
+     "note": "速度与 KV 最好；精度基准（ppl 比 mix 略差）。"},
+    {"key": "mix3bpw", "label": "mix3bpw · 综合最优",
+     "dir": "DeepSeek-V4.1-Flash-1017-EXL3-mix3bpw",
+     "repo": "local/DeepSeek-V4.1-Flash-1017-EXL3-mix3bpw", "revision": "",
+     "bits": "40 层全 3bit · 草稿 4bit",
+     "avg_bits": 3.0, "mtp_bits": 4,
+     "weights_gib": 207.56, "kv_tokens": 4945442, "kv_ratio": 4.72,
+     "decode": "163~180 tok/s（长输出 206）", "ppl_code": 3.4907, "ppl_prose": 7.7285,
+     "note": "推荐：精度显著优于 2.9bpw，速度与 KV 只小幅下降。"},
+    {"key": "ext4bit", "label": "ext4bit · 精度档",
+     "dir": "DeepSeek-V4.1-Flash-1017-EXL3-mix3ext",
+     "repo": "local/DeepSeek-V4.1-Flash-1017-EXL3-mix3ext", "revision": "",
+     "bits": "10 层 4bit + 30 层 3bit · 草稿 4bit",
+     "avg_bits": 3.25, "mtp_bits": 4,
+     "weights_gib": 223.38, "kv_tokens": 3751708, "kv_ratio": 3.58,
+     "decode": "118~134 tok/s", "ppl_code": 3.4829, "ppl_prose": 7.7046,
+     "note": "0–4、35–39 换 4bit；仅 10 层就要 −27% decode，精度相对 mix 不显著。"},
+    {"key": "35bpw", "label": "3.5bpw · 全量 4bit",
+     "dir": "DeepSeek-V4.1-Flash-1017-EXL3-3.5bpw",
+     "repo": "LibertAIDAI/DeepSeek-V4.1-Flash-1017-EXL3-3.5bpw",
+     "revision": "04a492fc3b4d25ddbab8f2d2f07f235ec77c9010",
+     "bits": "20 层 4bit + 20 层 3bit · 草稿 6bit",
+     "avg_bits": 3.5, "mtp_bits": 6,
+     "weights_gib": 242.37, "kv_tokens": 2320054, "kv_ratio": 2.21,
+     "decode": "105~114 tok/s", "ppl_code": 3.4892, "ppl_prose": 7.6972,
+     "note": "实测被 ext4bit 支配：精度相当、更慢、KV 更少。"},
+]
+VARIANT_BY_KEY = {v["key"]: v for v in VARIANTS}
+VARIANT_STATE = LOG_DIR / "variant-state.json"
+# [variant-default-1122] The variant the deployment must come back to: a
+# persistent record next to the recipe logs (the pins themselves already live in
+# prepare.sh/start.sh, so a restart keeps whichever variant is pinned; this file
+# is what the page shows as "默认" and what 「恢复默认」 re-applies).
+VARIANT_DEFAULT_FILE = LOG_DIR / "variant-default.json"
+VARIANT_HYBRID_DIR = "DeepSeek-V4.1-Flash-1017-hybrid-exl3-fp8"
+VARIANT_EXL3_RE = r"^(layers|mtp)\.\d+\.ffn\.experts(\.|$)"
+VARIANT_DROP_RE = r"\.engram\.embed\."
+VARIANT_BUILDER = "/opt/assembly/plugin/tools/sm80/build_hybrid_checkpoint.py"
+VARIANT_IMAGE = "dsv41-flash:1.0.2"
 READONLY_KEYS = ["HOST", "IMAGE", "MODELS_DIR", "HF_ENDPOINT", "EXTRA_ARGS"]
 PORT_SYNC = Path("/home/ll/dsv41-port-sync.sh")
 
@@ -833,6 +888,349 @@ def _service_worker(action):
             _apply_lock.release()
 
 
+
+# ------------------------------------------------- [variant-1122] weight variant
+def _models_dir():
+    return Path(parse_env().get("MODELS_DIR") or "/media/ll/data/dsv41-models")
+
+
+def _variant_dir(v):
+    return _models_dir() / v["dir"]
+
+
+def _pin_text(name):
+    try:
+        return (REPO / name).read_text(encoding="utf-8")
+    except OSError:
+        return ""
+
+
+def _current_variant_key():
+    """Which variant the recipe pins point at (prepare.sh EXPORT_DIR)."""
+    m = re.search(r"^EXPORT_DIR=(/models/[^\n]+)", _pin_text("docker/prepare.sh"), re.M)
+    if not m:
+        return None
+    for v in VARIANTS:
+        if m.group(1).rstrip("/") == "/models/" + v["dir"]:
+            return v["key"]
+    return None
+
+
+def _variant_complete(v):
+    d = _variant_dir(v)
+    if not (d / "model.safetensors.index.json").is_file():
+        return False
+    rc, _out = run(["bash", str(REPO / "docker/prepare.sh"), "check", str(d), "export"], 30)
+    return rc == 0
+
+
+def _hybrid_index_gib():
+    try:
+        d = json.loads((_models_dir() / VARIANT_HYBRID_DIR /
+                        "model.safetensors.index.json").read_text(encoding="utf-8"))
+        return round(d["metadata"]["total_size"] / 2 ** 30, 2)
+    except Exception:
+        return None
+
+
+def _variant_state():
+    try:
+        return json.loads(VARIANT_STATE.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def _write_variant_state(**kw):
+    st = _variant_state()
+    st.update(kw)
+    st["updated_at"] = datetime.now().strftime("%F %T")
+    try:
+        VARIANT_STATE.parent.mkdir(parents=True, exist_ok=True)
+        _write_atomic(VARIANT_STATE, json.dumps(st, ensure_ascii=False, indent=1), 0o600)
+    except Exception:
+        pass
+    return st
+
+
+def default_variant():
+    try:
+        d = json.loads(VARIANT_DEFAULT_FILE.read_text(encoding="utf-8"))
+        if d.get("key") in VARIANT_BY_KEY:
+            return d
+    except Exception:
+        pass
+    return {}
+
+
+def set_default_variant(key, saved_by=""):
+    v = VARIANT_BY_KEY.get(key)
+    if not v:
+        raise ValueError("未知变体：%s" % key)
+    rec = {
+        "key": key,
+        "label": v["label"],
+        "dir": v["dir"],
+        "repo": v["repo"],
+        "revision": v.get("revision") or "",
+        "avg_bits": v.get("avg_bits"),
+        "mtp_bits": v.get("mtp_bits"),
+        "saved_at": datetime.now().strftime("%F %T"),
+        "saved_by": saved_by,
+    }
+    VARIANT_DEFAULT_FILE.parent.mkdir(parents=True, exist_ok=True)
+    _write_atomic(VARIANT_DEFAULT_FILE,
+                  json.dumps(rec, ensure_ascii=False, indent=1), 0o644)
+    _write_variant_state(default=key)
+    return rec
+
+
+def variant_table():
+    """Everything the page needs: the four builds, readiness and what runs now."""
+    current = _current_variant_key()
+    running = runtime_status()
+    hybrid_gib = _hybrid_index_gib()
+    out = []
+    for v in VARIANTS:
+        row = {k: v[k] for k in ("key", "label", "dir", "bits", "weights_gib",
+                                 "kv_tokens", "kv_ratio", "decode", "ppl_code",
+                                 "ppl_prose", "note", "avg_bits", "mtp_bits")}
+        row["current"] = v["key"] == current
+        row["ready"] = _variant_complete(v)
+        row["dir_path"] = str(_variant_dir(v))
+        out.append(row)
+    st = _variant_state()
+    dflt = default_variant()
+    dkey = dflt.get("key")
+    for row in out:
+        row["default"] = row["key"] == dkey
+    return {
+        "ok": True,
+        "current": current,
+        "default": dkey,
+        "default_label": VARIANT_BY_KEY[dkey]["label"] if dkey else None,
+        "default_saved_at": dflt.get("saved_at"),
+        "current_label": VARIANT_BY_KEY[current]["label"] if current else None,
+        "hybrid_index_gib": hybrid_gib,
+        "variants": out,
+        "switching": st,
+        "running": {"health": running.get("health"),
+                    "kv_tokens": kv_cache_tokens(),
+                    "model": (running.get("model") or "")},
+        "hint": ("切换 = 改写 recipe pin + 从该导出重建 hybrid + 冷启（约 7 分钟，期间 API 不可用）"
+                 + ("　·　默认启动项：" + VARIANT_BY_KEY[dkey]["label"] if dkey else "　·　尚未设置默认启动项")),
+    }
+
+
+def _rewrite_variant_pins(v):
+    """Point prepare.sh / start.sh / docker-compose.yml at one export dir.
+
+    Timestamped backups; returns the list of file: line pairs it changed.
+    """
+    ts = datetime.now().strftime("%Y%m%d-%H%M%S")
+    new_dir = "/models/" + v["dir"]
+    subs = {
+        "docker/prepare.sh": [
+            (r'^EXPORT_REPO="\$\{EXPORT_REPO:-[^}]*\}"',
+             'EXPORT_REPO="${EXPORT_REPO:-%s}"' % v["repo"]),
+            (r'^EXPORT_REVISION="\$\{EXPORT_REVISION:-[^}]*\}"',
+             'EXPORT_REVISION="${EXPORT_REVISION:-%s}"' % (v.get("revision") or "")),
+            (r"^EXPORT_DIR=/models/[^\n]*", "EXPORT_DIR=" + new_dir),
+        ],
+        "start.sh": [
+            (r'^EXPORT_REPO="\$\{EXPORT_REPO:-[^}]*\}"',
+             'EXPORT_REPO="${EXPORT_REPO:-%s}"' % v["repo"]),
+            (r"^EXPORT_MOUNT=/models/[^\n]*", "EXPORT_MOUNT=" + new_dir),
+        ],
+    }
+    changed = []
+    for rel, pairs in subs.items():
+        path = REPO / rel
+        text = path.read_text(encoding="utf-8")
+        new = text
+        hits = 0
+        for pat, rep in pairs:
+            new, n = re.subn(pat, rep, new, flags=re.M)
+            hits += n
+        if new != text:
+            shutil.copy2(path, path.with_name(path.name + ".bak-variant-" + ts))
+            path.write_text(new, encoding="utf-8")
+            changed.append("%s：%d 处" % (rel, hits))
+    # compose: the two export volume lines
+    cpath = REPO / "docker-compose.yml"
+    ctext = cpath.read_text(encoding="utf-8")
+    lines = []
+    n = 0
+    for line in ctext.splitlines(True):
+        if "DeepSeek-V4.1-Flash-1017-EXL3-" in line and line.strip().startswith("- ${MODELS_DIR"):
+            ro = ":ro" in line
+            lines.append("      - ${MODELS_DIR:-./models}/%s:%s%s\n" % (v["dir"], new_dir,
+                                                                      ":ro" if ro else ""))
+            n += 1
+        else:
+            lines.append(line)
+    newc = "".join(lines)
+    if newc != ctext:
+        shutil.copy2(cpath, cpath.with_name(cpath.name + ".bak-variant-" + ts))
+        cpath.write_text(newc, encoding="utf-8")
+        changed.append("docker-compose.yml：%d 条挂载" % n)
+    return changed
+
+
+def _normalise_hybrid_meta(v):
+    """Stamp the variant's real bit rates into the hybrid metadata.
+
+    The hybrid build copies the export's config.json, and a synthetic export's
+    copied config can carry another export's avg_bits (the 2.9bpw one), which
+    would make the console show a wrong "平均 X bpw". Write the variant's own
+    values into both files the console may read.
+    """
+    hybrid = _models_dir() / VARIANT_HYBRID_DIR
+    note = "%s: avg_bits=%s, mtp_bits=%s (routed experts per layer as in the variant table)" % (
+        v["key"], v.get("avg_bits"), v.get("mtp_bits"))
+    hp = hybrid / "config.json"
+    try:
+        c = json.loads(hp.read_text(encoding="utf-8"))
+        q = c.setdefault("quantization_config", {})
+        e = q.setdefault("exl3_export", {})
+        e["avg_bits"] = v["avg_bits"]
+        e["mtp_bits"] = v["mtp_bits"]
+        e["note"] = note
+        hp.write_text(json.dumps(c, indent=2, ensure_ascii=False), encoding="utf-8")
+    except Exception:
+        return False
+    qp = hybrid / "quantization_config.json"
+    try:
+        q = json.loads(qp.read_text(encoding="utf-8"))
+        e = q.setdefault("exl3_export", {})
+        e["avg_bits"] = v["avg_bits"]
+        e["mtp_bits"] = v["mtp_bits"]
+        e["note"] = note
+        qp.write_text(json.dumps(q, indent=2, ensure_ascii=False), encoding="utf-8")
+    except Exception:
+        pass
+    return True
+
+
+def _hybrid_hashes():
+    hybrid = _models_dir() / VARIANT_HYBRID_DIR
+    out = []
+    for name in ("config.json", "model.safetensors.index.json", "quantization_config.json"):
+        h = hashlib.sha256()
+        with open(hybrid / name, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                h.update(chunk)
+        out.append("%s=%s" % (name, h.hexdigest()))
+    return out
+
+
+def _set_hybrid_sha256(lines):
+    path = REPO / "docker/prepare.sh"
+    text = path.read_text(encoding="utf-8")
+    m = re.search(r'HYBRID_SHA256="([^"]*)"', text)
+    block = 'HYBRID_SHA256="%s"' % "\n".join(lines)
+    if not m:
+        return False
+    if text[m.start():m.end()] == block:
+        return True
+    ts = datetime.now().strftime("%Y%m%d-%H%M%S")
+    shutil.copy2(path, path.with_name(path.name + ".bak-varianthash-" + ts))
+    path.write_text(text[:m.start()] + block + text[m.end():], encoding="utf-8")
+    return True
+
+
+def _rebuild_hybrid(v, logf):
+    """Empty the hybrid link dir and rebuild it from variant v's export."""
+    models = _models_dir()
+    hybrid = models / VARIANT_HYBRID_DIR
+    export = models / v["dir"]
+    hybrid.mkdir(parents=True, exist_ok=True)
+    for name in os.listdir(hybrid):
+        p = hybrid / name
+        if p.is_symlink() or (p.is_file() and not name.startswith("model-")):
+            try:
+                p.unlink()
+            except OSError:
+                pass
+    cmd = ["docker", "run", "--rm", "--user", "%d:%d" % (os.getuid(), os.getgid()),
+           "-v", "%s:/models/%s:ro" % (export, v["dir"]),
+           "-v", "%s:/models/DeepSeek-V4.1-Flash-1017-engram:ro" % (models / "DeepSeek-V4.1-Flash-1017"),
+           "-v", "%s:/models/%s" % (hybrid, VARIANT_HYBRID_DIR),
+           "-v", "%s:/cache" % (REPO / "cache"),
+           "--entrypoint", "/opt/venv/bin/python", VARIANT_IMAGE, VARIANT_BUILDER,
+           "--export", "/models/" + v["dir"],
+           "--source", "/models/DeepSeek-V4.1-Flash-1017-engram",
+           "--exl3-modules", VARIANT_EXL3_RE, "--drop", VARIANT_DROP_RE,
+           "--method", "deepseek_v4_fp8", "--out", "/models/" + VARIANT_HYBRID_DIR]
+    logf.write("[%s] hybrid build: %s\n" % (datetime.now().strftime("%F %T"), v["dir"]))
+    logf.flush()
+    p = subprocess.run(cmd, capture_output=True, text=True)
+    logf.write((p.stdout or "")[-1500:] + (p.stderr or "")[-1500:])
+    logf.flush()
+    return p.returncode == 0
+
+
+def _variant_worker(key, restart=True):
+    v = VARIANT_BY_KEY.get(key)
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    with open(APPLY_LOG, "w", encoding="utf-8") as lf:
+        lf.write("[%s] 切换到 %s（%s）\n" % (datetime.now().strftime("%F %T"),
+                                            v["label"] if v else key, key))
+        lf.flush()
+        with _state_lock:
+            _apply_state.update(phase="running", action="variant-" + str(key),
+                                started_at=time.time(), rc=None,
+                                message="正在切换权重变体（改写 pin → 重建 hybrid → 冷启，约 7 分钟）")
+        try:
+            if not v:
+                raise ValueError("未知变体：%s" % key)
+            if not _variant_complete(v):
+                raise ValueError("导出目录不完整：%s" % _variant_dir(v))
+            changed = _rewrite_variant_pins(v)
+            _write_variant_state(key=key, phase="pinned", changed=changed)
+            lf.write("[%s] pins: %s\n" % (datetime.now().strftime("%F %T"), "; ".join(changed)))
+            lf.write("[%s] stop via ./start.sh stop\n" % datetime.now().strftime("%F %T"))
+            lf.flush()
+            p = subprocess.Popen(["./start.sh", "stop"], cwd=str(REPO),
+                                 stdout=lf, stderr=subprocess.STDOUT, text=True)
+            _ = p.wait()
+            if not _rebuild_hybrid(v, lf):
+                raise RuntimeError("hybrid 重建失败（见上方构建输出）")
+            _normalise_hybrid_meta(v)
+            lines = _hybrid_hashes()
+            _set_hybrid_sha256(lines)
+            lf.write("[%s] hybrid rebuilt, sha256 refreshed\n" % datetime.now().strftime("%F %T"))
+            lf.flush()
+            _write_variant_state(key=key, phase="built", hybrid_sha256=lines)
+            if restart:
+                lf.write("[%s] start via ./start.sh start\n" % datetime.now().strftime("%F %T"))
+                lf.flush()
+                p = subprocess.Popen(["./start.sh", "start"], cwd=str(REPO),
+                                     stdout=lf, stderr=subprocess.STDOUT, text=True)
+                rc = p.wait()
+                if rc == 0:
+                    run(["docker", "update", "--restart", "unless-stopped", "dsv41-flash"], 10)
+                    sync_gateway()
+                lf.write("[%s] start rc=%s\n" % (datetime.now().strftime("%F %T"), rc))
+                if rc != 0:
+                    raise RuntimeError("启动脚本返回 %s" % rc)
+            if default_variant().get("key") == key:
+                try:
+                    set_default_variant(key, "system")
+                except Exception:
+                    pass
+            _write_variant_state(key=key, phase="done", finished_at=time.time())
+            with _state_lock:
+                _apply_state.update(phase="done", rc=0, finished_at=time.time(),
+                                    message="完成：已切到 %s" % v["label"])
+        except Exception as exc:
+            _write_variant_state(key=key, phase="failed", error=str(exc))
+            with _state_lock:
+                _apply_state.update(phase="failed", rc=1, finished_at=time.time(),
+                                    message="切换失败：%s" % exc)
+        finally:
+            _apply_lock.release()
+
+
 # ---------------------------------------------------------------- HTTP layer
 class Handler(BaseHTTPRequestHandler):
     server_version = "dsv41-config/1.0"
@@ -918,6 +1316,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, {"ok": True, "runtime": runtime_status(force=True),
                                    "pending": diff_config(), "apply": apply_status(),
                                    "defaults": default_summary()})
+        if path == "/api/variants":
+            return self._send(200, variant_table())
         if path == "/api/defaults":
             return self._send(200, {"ok": True, "defaults": default_summary()})
         if path == "/api/apply":
@@ -945,7 +1345,7 @@ class Handler(BaseHTTPRequestHandler):
         path = self.path.split("?")[0]
         self._access("POST", path)
         if path not in ("/api/config", "/api/defaults", "/api/apply",
-                        "/api/service", "/api/rollback"):
+                        "/api/service", "/api/rollback", "/api/variants"):
             return self._send(404, {"ok": False, "error": "not found"})
         body = self._body()
         if body is None:
@@ -1112,6 +1512,61 @@ class Handler(BaseHTTPRequestHandler):
                                     log="")
             threading.Thread(target=_service_worker, args=(action,), daemon=True).start()
             return self._send(200, {"ok": True, "action": action, "apply": apply_status()})
+
+        if path == "/api/variants":
+            # [variant-1122] switch the served EXL3 build: rewrite recipe pins,
+            # rebuild the hybrid link dir, refresh HYBRID_SHA256, restart.
+            action = str(body.get("action", "switch")).strip()
+            by = self.client_address[0]
+            if action == "set_default":
+                key = str(body.get("key", "")).strip()
+                try:
+                    rec = set_default_variant(key, by)
+                except ValueError:
+                    return self._send(400, {"ok": False,
+                        "error": "未知变体，可选：" + " / ".join(v["key"] for v in VARIANTS)})
+                return self._send(200, {"ok": True, "default": rec,
+                    "message": "已把 %s 设为默认启动项（当前 pin %s；点「恢复默认」可随时切回）"
+                               % (rec["label"], _current_variant_key() or "未知")})
+            if action == "restore_default":
+                dflt = default_variant()
+                if not dflt:
+                    return self._send(404, {"ok": False, "error": "尚未设置默认启动项"})
+                key = dflt["key"]
+                v = VARIANT_BY_KEY[key]
+                if not _variant_complete(v):
+                    return self._send(409, {"ok": False,
+                        "error": "默认启动项的导出目录不完整：%s" % _variant_dir(v)})
+                if not _apply_lock.acquire(blocking=False):
+                    return self._send(409, {"ok": False, "error": "已有一次重建 / 启停 / 切换任务正在进行"})
+                with _state_lock:
+                    _apply_state.update(phase="starting", action="variant-" + key,
+                                        started_at=time.time(), finished_at=None, rc=None,
+                                        message="准备切回默认启动项 %s" % v["label"], log="")
+                threading.Thread(target=_variant_worker, args=(key, True), daemon=True).start()
+                return self._send(200, {"ok": True, "switching": _variant_state(),
+                                        "apply": apply_status()})
+            if action != "switch":
+                return self._send(400, {"ok": False,
+                    "error": "action 只能是 switch / set_default / restore_default"})
+            key = str(body.get("key", "")).strip()
+            v = VARIANT_BY_KEY.get(key)
+            if not v:
+                return self._send(400, {"ok": False,
+                    "error": "未知变体，可选：" + " / ".join(v["key"] for v in VARIANTS)})
+            if not _variant_complete(v):
+                return self._send(409, {"ok": False,
+                    "error": "该变体的导出目录不完整（%s），先在宿主补齐权重" % _variant_dir(v)})
+            if not _apply_lock.acquire(blocking=False):
+                return self._send(409, {"ok": False, "error": "已有一次重建 / 启停 / 切换任务正在进行"})
+            restart = bool(body.get("restart", True))
+            with _state_lock:
+                _apply_state.update(phase="starting", action="variant-" + key,
+                                    started_at=time.time(), finished_at=None, rc=None,
+                                    message="准备切换权重变体 %s" % v["label"], log="")
+            threading.Thread(target=_variant_worker, args=(key, restart), daemon=True).start()
+            return self._send(200, {"ok": True, "switching": _variant_state(),
+                                    "apply": apply_status()})
 
         if path == "/api/rollback":
             name = str(body.get("backup", ""))

@@ -127,3 +127,54 @@ python3 test_default_config.py     # 纯标准库；在临时目录里跑，不�
   `.env` 值当成运行值保存。
 - 配方升级（`./start.sh update`）不会自动改动 `logs/default-start.*`；如需保留旧默认，
   先在页面「保存 .env 为默认」或另存副本。
+
+## 功能：权重变体切换（[variant-1122]）
+
+页面（:8002）新增「权重变体」卡片，四档 EXL3 构建一键切换，每个档位显示本机实测值：
+
+| key | 专家比特 | 整机权重 | KV（1M 并发） | ppl code/prose | decode |
+| --- | --- | --- | --- | --- | --- |
+| `29bpw` | 35×3bit + 5×2bit，草稿 4bit | 199.65 GiB | 5.28× | 3.5011 / 7.7645 | 163~176 |
+| `mix3bpw`（当前默认） | 40×3bit，草稿 4bit | 207.56 GiB | 4.72× | 3.4907 / 7.7285 | 163~180 |
+| `ext4bit` | 10×4bit + 30×3bit，草稿 4bit | 223.38 GiB | 3.58× | 3.4829 / 7.7046 | 118~134 |
+| `35bpw` | 20×4bit + 20×3bit，草稿 6bit | 242.37 GiB | 2.21× | 3.4892 / 7.6972 | 105~114 |
+
+切换动作（服务端后台任务，复用「任务进度」卡片与 `logs/config-apply.log`）：
+
+1. 改写 recipe pin：`docker/prepare.sh`（`EXPORT_REPO/REVISION/DIR`）、`start.sh`
+   （`EXPORT_REPO/EXPORT_MOUNT`）、`docker-compose.yml`（两条挂载），每文件留
+   `*.bak-variant-<时间戳>`；
+2. `./start.sh stop` → 清空 hybrid 链接目录 → 用 `build_hybrid_checkpoint.py` 从该导出重建；
+3. 回写变体真实位宽到 hybrid 元数据（`exl3_export.avg_bits/mtp_bits`），再刷新
+   `HYBRID_SHA256`（否则 `prepare.sh` 会拒绝非"验证过的字节"）；
+4. `./start.sh start`（约 7 分钟），健康后重置 `restart=unless-stopped` 并同步端口网关。
+
+API：
+
+- `GET /api/variants`：四档列表（`ready` = 导出目录通过 `prepare.sh check`）、当前 pin、
+  hybrid 索引体积、最近一次切换任务状态；
+- `POST /api/variants`（需 `X-Admin-Key`）：`{"action":"switch","key":"mix3bpw","restart":true}`；
+  已有任务进行中返回 409，未知 key 返回 400，导出不完整返回 409。
+
+**元数据注意**：hybrid 构建是"复制导出的 config.json"，而 EXL3 导出器把 `avg_bits` 放在
+`quantization_config` 顶层；合成导出（`merge_exports.py`）历史上复制了 2.9bpw 的 config，
+导致控制台把 mix3bpw 显示成"平均 2.90 bpw"。现在三层防护：合成导出按张量头实算位宽、
+修正两个合成导出的 config、切换时按变体表回写 hybrid 元数据。
+
+测试：`python3 test_default_config.py` 覆盖 pin 改写（含幂等）、当前变体识别、hybrid 哈希回写、
+未知变体拒绝；全部通过。
+
+### 默认启动项（[variant-default-1122]）
+
+变体卡片上点「设为默认」会把该档写入 `logs/variant-default.json`（`key/label/dir/repo/revision/
+avg_bits/mtp_bits/saved_at/saved_by`），只写记录、不重建不重启：
+
+- 卡片显示「默认」徽标，`GET /api/variants` 返回 `default` / `default_label` / `default_saved_at`；
+- 「恢复默认」按钮（`POST /api/variants {"action":"restore_default"}`）会按默认档重放
+  pin 改写 → 重建 hybrid → 冷启，用于误切到别的档位后一键回来；
+- 默认档不改变 recipe 的启动参数快照：`logs/default-start.env`（`MAX_SEQS=4`、`MAX_BATCHED=4096`、
+  `DSPARK=7`、`MAX_MODEL_LEN=1048576`、`auto_start: true`）仍是"启动时自动套用的参数"，
+  两者互补：**参数**由 default-start 快照管，**权重档位**由 variant-default 记录管。
+
+当前值（2026-11-22 13:07 设置）：`mix3bpw · 综合最优`，pin 与之一致；`DRY=1 ./start.sh start`
+已验证它确实把 `…-EXL3-mix3bpw` 挂进容器。

@@ -262,6 +262,114 @@ def main():
     assert_eq(code, 200, "POST clear")
     assert_eq(data["defaults"]["exists"], False, "cleared")
 
+
+    # ---------------------------------------------------------------- [variant-1122]
+    # 权重变体：pin 改写、当前变体识别、hybrid 哈希回写、就绪判断。
+    fake_repo = tmp / "recipe-variant"
+    (fake_repo / "docker").mkdir(parents=True)
+    (fake_repo / "logs").mkdir(parents=True)
+    (fake_repo / ".env").write_text(ENV.replace("/tmp/models", str(tmp / "models")),
+                                    encoding="utf-8")
+    (fake_repo / "docker/prepare.sh").write_text(
+        'EXPORT_REPO="${EXPORT_REPO:-local/DeepSeek-V4.1-Flash-1017-EXL3-mix3bpw}"\n'
+        'EXPORT_REVISION="${EXPORT_REVISION:-}"\n'
+        'EXPORT_DIR=/models/DeepSeek-V4.1-Flash-1017-EXL3-mix3bpw\n'
+        'HYBRID_SHA256="config.json=aaa\nmodel.safetensors.index.json=bbb\n'
+        'quantization_config.json=ccc"\n', encoding="utf-8")
+    (fake_repo / "start.sh").write_text(
+        'EXPORT_REPO="${EXPORT_REPO:-local/DeepSeek-V4.1-Flash-1017-EXL3-mix3bpw}"\n'
+        'EXPORT_MOUNT=/models/DeepSeek-V4.1-Flash-1017-EXL3-mix3bpw\n', encoding="utf-8")
+    (fake_repo / "docker-compose.yml").write_text(
+        "      - ${MODELS_DIR:-./models}/DeepSeek-V4.1-Flash-1017-EXL3-mix3bpw:"
+        "/models/DeepSeek-V4.1-Flash-1017-EXL3-mix3bpw\n"
+        "      - ${MODELS_DIR:-./models}/DeepSeek-V4.1-Flash-1017-EXL3-mix3bpw:"
+        "/models/DeepSeek-V4.1-Flash-1017-EXL3-mix3bpw:ro\n", encoding="utf-8")
+    models = tmp / "models"
+    for v in mod.VARIANTS:
+        d = models / v["dir"]
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "model.safetensors.index.json").write_text(
+            json.dumps({"metadata": {"total_size": 1}, "weight_map": {}}), encoding="utf-8")
+    hybrid = models / mod.VARIANT_HYBRID_DIR
+    hybrid.mkdir(parents=True, exist_ok=True)
+    for name in ("config.json", "model.safetensors.index.json", "quantization_config.json"):
+        (hybrid / name).write_text("{}", encoding="utf-8")
+    # fake prepare.sh check always succeeds for a dir holding the index
+    (fake_repo / "docker/prepare.sh").write_text(
+        (fake_repo / "docker/prepare.sh").read_text(encoding="utf-8") +
+        'if [ "${1:-}" = check ]; then [ -f "$2/model.safetensors.index.json" ]; exit $?; fi\n',
+        encoding="utf-8")
+    mod.REPO = fake_repo
+    mod.ENV_FILE = fake_repo / ".env"
+    mod.LOG_DIR = fake_repo / "logs"
+    mod.VARIANT_STATE = mod.LOG_DIR / "variant-state.json"
+    mod.APPLY_LOG = mod.LOG_DIR / "config-apply.log"
+
+    assert_eq(mod._current_variant_key(), "mix3bpw", "current variant detected")
+    table = mod.variant_table()
+    assert_eq([r["key"] for r in table["variants"]], ["29bpw", "mix3bpw", "ext4bit", "35bpw"],
+              "variant order")
+    assert_eq(sum(1 for r in table["variants"] if r["current"]), 1, "one current variant")
+    assert_eq(all(r["ready"] for r in table["variants"]), True, "all variants ready")
+
+    changed = mod._rewrite_variant_pins(mod.VARIANT_BY_KEY["ext4bit"])
+    assert_eq(len(changed), 3, "three files rewritten")
+    assert_eq(mod._current_variant_key(), "ext4bit", "current variant after rewrite")
+    prep = (fake_repo / "docker/prepare.sh").read_text(encoding="utf-8")
+    if "EXPORT_DIR=/models/DeepSeek-V4.1-Flash-1017-EXL3-mix3ext" not in prep:
+        fail("prepare.sh EXPORT_DIR not rewritten")
+    start = (fake_repo / "start.sh").read_text(encoding="utf-8")
+    if "EXPORT_MOUNT=/models/DeepSeek-V4.1-Flash-1017-EXL3-mix3ext" not in start:
+        fail("start.sh EXPORT_MOUNT not rewritten")
+    comp = (fake_repo / "docker-compose.yml").read_text(encoding="utf-8")
+    comp_lines = [ln for ln in comp.splitlines() if "DeepSeek-V4.1-Flash-1017-EXL3-mix3ext" in ln]
+    assert_eq(len(comp_lines), 2, "compose mounts rewritten")
+    backups = list((fake_repo / "docker").glob("prepare.sh.bak-variant-*"))
+    assert_eq(len(backups), 1, "prepare.sh backup written")
+
+    # idempotent: rewriting the same variant again must not create new backups
+    mod._rewrite_variant_pins(mod.VARIANT_BY_KEY["ext4bit"])
+    assert_eq(len(list((fake_repo / "docker").glob("prepare.sh.bak-variant-*"))), 1,
+              "no backup on no-op rewrite")
+
+    # hybrid sha256 refresh
+    lines = mod._hybrid_hashes()
+    assert_eq(len(lines), 3, "three hashes")
+    mod._set_hybrid_sha256(lines)
+    prep = (fake_repo / "docker/prepare.sh").read_text(encoding="utf-8")
+    if lines[0] not in prep:
+        fail("HYBRID_SHA256 not updated")
+
+    # unknown variant => POST rejects before touching anything
+    code, data = post("/api/variants", {"action": "switch", "key": "nope"})
+    assert_eq(code, 400, "unknown variant rejected")
+
+
+    # default startup variant: record + API actions
+    mod.VARIANT_DEFAULT_FILE = mod.LOG_DIR / "variant-default.json"
+    assert_eq(mod.default_variant(), {}, "no default before setting")
+    rec = mod.set_default_variant("mix3bpw", "test")
+    assert_eq(rec["key"], "mix3bpw", "default key")
+    assert_eq(mod.default_variant()["key"], "mix3bpw", "default persisted")
+    tbl = mod.variant_table()
+    assert_eq(tbl["default"], "mix3bpw", "table default")
+    assert_eq([r["key"] for r in tbl["variants"] if r["default"]], ["mix3bpw"], "one default flag")
+    try:
+        mod.set_default_variant("nope")
+        fail("unknown default accepted")
+    except ValueError:
+        pass
+    code, data = post("/api/variants", {"action": "set_default", "key": "nope"})
+    assert_eq(code, 400, "unknown set_default rejected")
+    code, data = post("/api/variants", {"action": "restore_default"})
+    assert_eq(code, 200, "restore_default accepted (background)")
+
+    # restore original paths for anything after this point
+    mod.REPO = tmp / "recipe"
+    mod.ENV_FILE = mod.REPO / ".env"
+    mod.LOG_DIR = mod.REPO / "logs"
+    mod.VARIANT_STATE = mod.LOG_DIR / "variant-state.json"
+
     srv.shutdown()
     print("ALL OK")
     # best-effort cleanup

@@ -51,3 +51,11 @@ work/
 # 本地工作快照（WIP 补丁与运行抓包，非可复用产物）
 /patches/wip/
 /v3capture.ndjson
+
+# CodeGraph 本地索引（编辑器/代理工具产物，非源码）
+.codegraph/
+
+# 与 vLLM 管理台无关的独立演示作品（碰巧放在同一目录，勿误提交）
+/balance12-demo/
+/tidal-rider/
+/潮汐骑士.html

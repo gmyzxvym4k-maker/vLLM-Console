@@ -178,3 +178,27 @@ avg_bits/mtp_bits/saved_at/saved_by`），只写记录、不重建不重启：
 
 当前值（2026-11-22 13:07 设置）：`mix3bpw · 综合最优`，pin 与之一致；`DRY=1 ./start.sh start`
 已验证它确实把 `…-EXL3-mix3bpw` 挂进容器。
+
+## 适配 Pure-TP4 运行栈（[tep4-adapt-1126]，2026-11-26）
+
+本页原有两块：**TEP4 满血部署**卡（[tep4-card-1124]）与 recipe 卡（配置编辑 / 默认启动配置 / 权重变体，
+只对 `dsv41-flash` + `recipe/.env` + `./start.sh` 生效）。11-25 起 8000 端口实际由
+`/media/ll/data/tep4/` 那套 **Pure TP4** 栈服务（`dsv41-tep4` + `dsv41-lmcache`），本次把 TEP4 卡片
+对齐到真实栈：
+
+- **启动脚本纠正**：`TEP4_RUN_SCRIPT` 由 `run-tep4.sh`（旧镜像 `localhost/vllm-main-sm80:…-tep4`，
+  legacy TEP4、无 LMCache、`swa-bounded-replay` 默认开）改为 **`run-dsv41.sh`**（新镜像
+  `ghcr.io/canoziia/vllm-sm80:latest` + Pure TP4 + params.json 驱动 + LMCache 挂载 +
+  `--no-swa-bounded-replay`）。此前从卡片点「启动/重启」会静默退回旧栈。
+- **回滚按钮语义**：`TEP4_ROLLBACK_SCRIPT` 改指 `run-tep4.sh`，按钮文案改为「回滚旧 TEP4 栈」。
+- **默认值对齐**：`TEP4_DEFAULTS` 的 `MAX_SEQS 32→6`、`POWER_LIMIT 250→180`（仅补 params.json 缺键时的兜底）。
+- **二级缓存真值**：`/api/tep4` 新增 `lmcache`（读 `127.0.0.1:18556/status` 的
+  `storage_manager.l1_manager.memory_total_bytes`，即 L1 内存档容量/已用/对象数/L2 adapter 数）
+  与 `launcher`、`extra_args`；卡片「二级缓存」行与「启动脚本」行据此显示。
+- **不再伪造运行态**：recipe 容器缺失时 `container_cmdline()` 不再返回 `dspark=0`，
+  `diff_config()` 直接返回空（此前会凭空报「DSpark 7→0」的假 pending）。
+- **栈标识**：`/api/config` 新增 `live_stack`（`tep4`/`recipe`）；TEP4 在线时 recipe 配置卡顶部
+  显示橙色提示「本卡不生效，请用 TEP4 卡片」。
+
+`/api/tep4` 的 `pending` 仍按真值比对，例如当前 `POWER_LIMIT` 保存 180 而 GPU 实际 250，
+会如实列出——要不要把功耗降到 180 由操作者点「应用功耗」决定（会改变吞吐）。

@@ -105,13 +105,79 @@
 <div class="head">
   <h1><i></i>DSV4.1-Flash 专属配置</h1>
   <span class="sub">DeepSeek-V4.1-Flash · 4× CMP 170HX · Docker recipe</span>
-  <span class="sub" id="buildTag" title="页面构建标记，用于确认浏览器加载的是最新版本">build 1122-1310</span>
+  <span class="sub" id="buildTag" title="页面构建标记，用于确认浏览器加载的是最新版本">build 1124-2330</span>
   <span class="spacer"></span>
   <span id="svcBadge" class="badge gray">检测中…</span>
   <button onclick="load(true)">刷新</button>
 </div>
 
 <div id="msg"></div>
+
+<div class="card" id="tep4Card" data-mark="[tep4-card-1124]">
+  <h2>TEP4 满血部署 <span class="hint">原生 MXFP4/MXFP8 · 非 EXL3 · 独立于下方 recipe</span></h2>
+  <div class="actions" style="margin-top:0;border-top:0;padding-top:0;margin-bottom:12px">
+    <span id="tep4Badge" class="badge gray">检测中…</span>
+    <span class="sub" id="tep4Hint">—</span>
+    <span class="grow"></span>
+    <button onclick="loadTep4()">刷新</button>
+    <button class="primary" onclick="tep4Action('start')">启动</button>
+    <button class="danger" onclick="tep4Action('stop')">停止</button>
+    <button onclick="tep4Action('restart')">重启</button>
+    <button class="danger" onclick="tep4Action('rollback')" title="切回旧镜像 localhost/vllm-main-sm80:...-tep4（legacy TEP4，无 LMCache、swa-bounded-replay 默认开）">回滚旧 TEP4 栈</button>
+  </div>
+  <div class="grid" id="tep4Form" style="margin-bottom:12px">
+  <div class="fld"><label>服务端口 <span title="引擎 --port">(?)</span></label>
+    <input id="f_t4_PORT" type="number" min="1024" max="65535" oninput="tep4Dirty=true">
+    <div class="tip">改端口后需重启；客户端 Base URL 要同步改。</div></div>
+  <div class="fld"><label>并发数 <span title="--max-num-seqs">(?)</span></label>
+    <input id="f_t4_MAX_SEQS" type="number" min="1" max="32" oninput="tep4Dirty=true">
+    <div class="tip">1–32；1M 上下文下受 KV 容量限制（约 1.9 路）。</div></div>
+  <div class="fld"><label>上下文 <span title="--max-model-len">(?)</span></label>
+    <input id="f_t4_MAX_MODEL_LEN" type="number" min="8192" max="1048576" step="1024" oninput="tep4Dirty=true">
+    <div class="chips" id="t4CtxChips">
+      <button type="button" class="chip" onclick="tep4SetCtx(131072)">128K</button>
+      <button type="button" class="chip" onclick="tep4SetCtx(262144)">256K</button>
+      <button type="button" class="chip" onclick="tep4SetCtx(524288)">512K</button>
+      <button type="button" class="chip" onclick="tep4SetCtx(1048576)">1M</button>
+    </div>
+    <div class="tip">8192–1048576（模型原生 1M）。</div></div>
+  <div class="fld"><label>批量 Token <span title="--max-num-batched-tokens">(?)</span></label>
+    <input id="f_t4_MAX_BATCHED" type="number" min="256" max="8192" step="128" oninput="tep4Dirty=true">
+    <div class="tip">256–8192，越大 prefill 越快、单步延迟越高。</div></div>
+  <div class="fld"><label>DSpark K <span title="num_speculative_tokens">(?)</span></label>
+    <input id="f_t4_DSPARK" type="number" min="0" max="7" oninput="tep4Dirty=true">
+    <div class="tip">0 关闭；1–4 固定；5–7 自适应。</div></div>
+  <div class="fld"><label>KV 显存 (GB/rank) <span title="--kv-cache-memory">(?)</span></label>
+    <input id="f_t4_KV_CACHE_GB" type="number" min="1" max="8" step="0.1" oninput="tep4Dirty=true">
+    <div class="tip">nvfp4_ds_mla；建议 2.2（≈2.01M tokens）。设到 4 GB 级会挤爆显存，多并发时必 OOM。</div></div>
+  <div class="fld"><label>模型名称 <span title="--served-model-name">(?)</span></label>
+    <input id="f_t4_SERVED_MODEL_NAME" type="text" spellcheck="false" oninput="tep4Dirty=true"></div>
+  <div class="fld"><label>模型路径 <span title="容器内 checkpoint 路径">(?)</span></label>
+    <input id="f_t4_MODEL_PATH" type="text" spellcheck="false" oninput="tep4Dirty=true"></div>
+  <div class="fld"><label>功耗上限 (W) <span title="每卡">(?)</span></label>
+    <input id="f_t4_POWER_LIMIT" type="number" min="100" max="300" oninput="tep4Dirty=true">
+    <div class="tip">100–300；点「应用功耗」立即生效并持久化。</div></div>
+  <div class="fld"><label>API Key <span title="留空=不修改">(?)</span></label>
+    <input id="f_t4_API_KEY" type="text" spellcheck="false" autocomplete="off" placeholder="留空 = 不修改" oninput="tep4Dirty=true"></div>
+</div>
+<div class="actions" style="margin-top:0">
+  <button onclick="tep4FromRunning()">以运行中参数填充</button>
+  <button class="primary" onclick="tep4Save(false)">保存参数（不重启）</button>
+  <button class="primary" onclick="tep4Save(true)">保存并应用（重启）</button>
+  <button onclick="tep4Power()">应用功耗</button>
+  <span class="sub" id="tep4Pending">—</span>
+</div>
+<div class="kv" id="tep4Kv"><div><b>加载中</b><span>—</span></div></div>
+  <div class="note info" style="margin-top:10px">
+    <b>这是当前实际在跑的栈</b>（<code>dsv41-tep4</code> + <code>dsv41-lmcache</code>）：
+    镜像 <code>ghcr.io/canoziia/vllm-sm80:latest</code>、Pure TP4、params.json 驱动、
+    LMCache CPU 二级缓存（L1 内存档）、<code>--no-swa-bounded-replay</code>。
+    启动/重启走 <code>run-dsv41.sh</code>，冷启动约 13 分钟。
+    <div style="margin-top:6px;color:var(--orange)">下方「配置编辑 / 权重变体 / 默认启动配置」只对旧 recipe
+    （<code>dsv41-flash</code>）生效——那个容器当前不存在，改它不会影响正在服务的 TEP4 栈。</div>
+  </div>
+</div>
+
 
 <div class="card">
   <h2>当前运行状态 <span class="hint" id="checkedAt">—</span></h2>
@@ -136,7 +202,8 @@
 </div>
 
 <div class="card">
-  <h2>配置编辑 <span class="hint">修改写入 .env，应用后需重建容器（约 6–9 分钟）</span></h2>
+  <h2>配置编辑 <span class="hint">recipe 栈（dsv41-flash）· 修改写入 .env，应用后需重建容器（约 6–9 分钟）</span></h2>
+  <div id="stackBanner"></div>
   <div class="note info">这些参数在 vLLM 启动时固定，保存后必须点「保存并应用」才会生效。应用期间 API 会短暂不可用；管理控制台、CORS 网关与 P2P 修复不受影响。改端口后 CORS 网关(8001)与浏览器跨域重定向会自动指向新端口，但客户端里填的 Base URL 要手动同步。</div>
   <div class="grid">
     <div class="fld">
@@ -324,6 +391,14 @@ async function load(silent){
   try{
     const d = await api('/api/config');
     lastValues = d.values || {};
+    // [stack-adapt-1126] 8000 端口实际由哪个栈服务；recipe 卡在 TEP4 在线时明确告知不生效。
+    const _sb = $('stackBanner');
+    if(_sb){
+      _sb.innerHTML = (d.live_stack === 'tep4')
+        ? '<div class="note warn">当前 :8000 由 <b>TEP4 栈（dsv41-tep4）</b>服务，本卡（recipe / dsv41-flash）'
+          + '<b>不生效</b>：这里的参数只写 recipe 的 .env，而该容器未运行。要改正在服务的参数，请用上方「TEP4 满血部署」卡片。</div>'
+        : '';
+    }
     const rt = d.runtime || {}, cmd = rt.cmdline || {};
     const ok = rt.health === 200;
     svcHealthy = ok;
@@ -785,6 +860,157 @@ async function dryRun(){
   }catch(e){ msg('预演失败：'+esc(e.message),'err'); }
 }
 
+
+// ---------------------------------------------------------------- TEP4 卡片
+function tep4Esc(s){ return esc(s); }
+function tesc_cmd(s){ return esc(s); }
+function tep4FmtTok(n){
+  n = Number(n)||0;
+  if(n >= 1048576) return (n/1048576).toFixed(2)+'M';
+  if(n >= 1024) return Math.round(n/1024)+'K';
+  return String(n||'—');
+}
+function renderTep4(t){
+  fillTep4Form(t);
+  if(!t) return;
+  const run = t.container_status === 'running';
+  const ok = run && Number(t.health) === 200;
+  const b = $('tep4Badge');
+  b.className = 'badge ' + (ok ? '' : (run ? 'warn' : 'gray'));
+  b.textContent = ok ? ('运行中 · ' + (t.health)) :
+    (run ? ('启动中 · health=' + t.health) : ('已停止 · ' + t.container_status));
+  $('tep4Hint').textContent = '检测于 ' + (t.checked_at || '—') +
+    (t.started_at ? (' · 启动 ' + t.started_at.replace('T',' ')) : '');
+  const c = t.config || {};
+  const g = (t.gpus||[]).map(x=>x.index+':'+x.limit).join(' / ');
+  const rows = [
+    ['容器 / 镜像', (t.container||'—') + ' · ' + (t.image||'—').split(':').slice(-1)[0]],
+    ['模型 / 上下文', (t.model||'—') + ' · ' + (t.max_model_len? tep4FmtTok(t.max_model_len) : '—')],
+    ['KV', 'nvfp4_ds_mla · ' + (t.kv_tokens? tep4FmtTok(t.kv_tokens)+' tokens' : '—') + (t.kv_blocks? (' · '+t.kv_blocks+' blocks') : '')],
+    ['并行', 'TP'+(c.tp||'—') + ' · PP'+(c.pp||'—') + ' · DCP'+(c.dcp||'—') + (c.ep? ' · EP 开' : '')],
+    ['并发 / 批', (c.seqs||'—') + ' 路 · ' + (c.batched||'—') + ' tok/步'],
+    ['投机', (c.spec_method||'—') + (c.spec_k!=null? (' · K='+c.spec_k) : '')],
+    ['Engram / 图', (c.engram? 'CPU offload 开' : '关') + ' · graph ' + (c.graph||'—')],
+    // [tep4-adapt-1126] CPU 二级缓存（LMCache L1）容量真值；无则显示未接入。
+    ['二级缓存', (()=>{ const m=t.lmcache;
+        if(!m || m.capacity_gb == null) return '未接入 LMCache';
+        return (m.healthy? '' : '⚠ 不健康 · ') + m.capacity_gb + ' GiB L1 · 已用 '
+          + (m.used_gb!=null? m.used_gb : '—') + ' GiB · L2 adapter ' + (m.l2_adapters!=null? m.l2_adapters : '—');
+      })()],
+    ['启动脚本', (t.launcher||'—')],
+    ['功耗上限', g || '—'],
+    ['显存 / 温度', (t.gpus||[]).map(x=>x.mem+' '+x.temp+'°C').join(' | ') || '—'],
+  ];
+  $('tep4Kv').innerHTML = rows.map(r=>'<div><b>'+tep4Esc(r[0])+'</b><span>'+tep4Esc(r[1])+'</span></div>').join('')
+    + '<div style="grid-column:1/-1"><b>启动命令</b><span><details><summary style="cursor:pointer">展开完整 vllm serve 参数</summary>'
+    + '<code style="white-space:pre-wrap;display:block;margin-top:4px;font-size:11px">'+tesc_cmd(t.cmdline||'—')+'</code></details></span></div>';
+}
+
+// ------------------------------------------------- TEP4 editable params [1124]
+let tep4Dirty = false;
+function t4(id){ const e=$(id); return e ? e.value.trim() : ''; }
+function tep4SetCtx(n){ $('f_t4_MAX_MODEL_LEN').value = n; tep4Dirty = true; }
+function fillTep4Form(t){
+  const p = (t && t.params) || {};
+  const set = (id, v, force) => {
+    if(!force && tep4Dirty) return;
+    const e = $(id); if(e && document.activeElement !== e) e.value = (v==null?'':v);
+  };
+  if(!tep4Dirty){
+    set('f_t4_PORT', p.PORT);
+    set('f_t4_MAX_SEQS', p.MAX_SEQS);
+    set('f_t4_MAX_MODEL_LEN', p.MAX_MODEL_LEN);
+    set('f_t4_MAX_BATCHED', p.MAX_BATCHED);
+    set('f_t4_DSPARK', p.DSPARK);
+    set('f_t4_KV_CACHE_GB', p.KV_CACHE_GB);
+    set('f_t4_SERVED_MODEL_NAME', p.SERVED_MODEL_NAME);
+    set('f_t4_MODEL_PATH', p.MODEL_PATH);
+    set('f_t4_POWER_LIMIT', p.POWER_LIMIT);
+    set('f_t4_API_KEY', '');
+  }
+  renderTep4Pending(t);
+}
+function renderTep4Pending(t){
+  const el = $('tep4Pending'); if(!el) return;
+  const pend = (t && t.pending) || [];
+  if(!pend.length){ el.textContent = tep4Dirty ? '有未保存的修改' : '参数与运行中一致'; return; }
+  el.textContent = '待生效：' + pend.map(x => x.label + ' ' + x.live + ' → ' + x.saved).join('；');
+}
+function tep4Collect(){
+  const v = {
+    PORT: t4('f_t4_PORT'),
+    MAX_SEQS: t4('f_t4_MAX_SEQS'),
+    MAX_MODEL_LEN: t4('f_t4_MAX_MODEL_LEN'),
+    MAX_BATCHED: t4('f_t4_MAX_BATCHED'),
+    DSPARK: t4('f_t4_DSPARK'),
+    KV_CACHE_GB: t4('f_t4_KV_CACHE_GB'),
+    SERVED_MODEL_NAME: t4('f_t4_SERVED_MODEL_NAME'),
+    MODEL_PATH: t4('f_t4_MODEL_PATH'),
+    POWER_LIMIT: t4('f_t4_POWER_LIMIT'),
+  };
+  const k = t4('f_t4_API_KEY'); if(k) v.API_KEY = k;
+  return v;
+}
+async function tep4FromRunning(){
+  if(!key()){ msg('填充需要管理密钥：请先在「管理密钥」输入框填入当前 API Key。','warn'); $('adminKey').focus(); return; }
+  try{
+    const d = await api('/api/tep4', {method:'POST', headers:headers(), body:JSON.stringify({action:'from_running'})});
+    tep4Dirty = false;
+    if(d.tep4) renderTep4(d.tep4);
+    msg('已把当前运行参数写入缺省值并填入表单','ok');
+  }catch(e){ msg('填充失败：' + esc(e.message), 'err'); }
+}
+
+async function tep4Save(apply){
+  if(!key()){ msg('保存 TEP4 参数需要管理密钥：请先在「管理密钥」输入框填入当前 API Key。','warn'); $('adminKey').focus(); return; }
+  if(apply && !confirm('保存并应用会重启 TEP4 引擎（约 15 分钟冷启动，期间 API 不可用）。确定？')) return;
+  try{
+    const d = await api('/api/tep4', {method:'POST', headers:headers(),
+      body:JSON.stringify({action: apply ? 'save_apply' : 'save', values: tep4Collect()})});
+    tep4Dirty = false;
+    msg(apply ? '参数已保存，正在重启 TEP4…' : '参数已保存（未重启，下次启动生效）', 'ok');
+    if(d.tep4) renderTep4(d.tep4);
+    if(apply){ let n=0; const tick=setInterval(async()=>{ n++; await loadTep4(); if(n>=40) clearInterval(tick); }, 5000); }
+  }catch(e){ msg('保存 TEP4 参数失败：' + esc(e.message), 'err'); }
+}
+async function tep4Power(){
+  if(!key()){ msg('应用功耗需要管理密钥：请先在「管理密钥」输入框填入当前 API Key。','warn'); $('adminKey').focus(); return; }
+  const w = parseInt(t4('f_t4_POWER_LIMIT'), 10);
+  if(!w){ msg('请先填写功耗上限（100–300 W）','warn'); return; }
+  try{
+    await api('/api/tep4', {method:'POST', headers:headers(), body:JSON.stringify({action:'power', power:w})});
+    msg('已把四卡功耗上限设为 ' + w + ' W 并写入持久化','ok');
+    await loadTep4();
+  }catch(e){ msg('设置功耗失败：' + esc(e.message), 'err'); }
+}
+
+async function loadTep4(){
+  try{
+    const d = await api('/api/tep4');
+    renderTep4(d.tep4);
+  }catch(e){
+    const b=$('tep4Badge'); if(b){ b.className='badge err'; b.textContent='配置服务不可达'; }
+  }
+}
+async function tep4Action(action){
+  if(!key()){ msg('TEP4 启停需要管理密钥：请先在「管理密钥」输入框填入当前 API Key。','warn'); $('adminKey').focus(); return; }
+  const labels = {start:'启动 TEP4', stop:'停止 TEP4', restart:'重启 TEP4', rollback:'回滚到旧 EXL3 栈'};
+  if(action==='rollback' && !confirm('回滚会停止 TEP4、启动旧 dsv41-flash（冷启约 7 分钟）。确定？')) return;
+  if(action==='stop' && !confirm('停止 TEP4 后 API 将不可用，确定？')) return;
+  if(action==='restart' && !confirm('重启 TEP4 需要约 15 分钟冷启动，期间 API 不可用。确定？')) return;
+  msg(labels[action] + '：已提交…', 'info');
+  try{
+    await api('/api/tep4', {method:'POST', headers:headers(), body:JSON.stringify({action:action})});
+    let n = 0;
+    const tick = setInterval(async ()=>{
+      n++;
+      await loadTep4();
+      if(n >= 30) clearInterval(tick);
+    }, 3000);
+    await loadTep4();
+  }catch(e){ msg('TEP4 操作失败：' + esc(e.message), 'err'); }
+}
+
 $('adminKey').value = sessionStorage.getItem('dsv41AdminKey') || '';
 $('adminKey').addEventListener('change', e => sessionStorage.setItem('dsv41AdminKey', e.target.value.trim()));
 $('f_API_KEY').addEventListener('input', e => { if(e.target.value) $('adminKey').placeholder = '与 API Key 相同'; });
@@ -797,6 +1023,10 @@ markCtx();
 if(navigator.serviceWorker && navigator.serviceWorker.getRegistrations){
   navigator.serviceWorker.getRegistrations().then(rs=>rs.forEach(r=>r.unregister())).catch(()=>{});
 }
+try{
+  if(window.__TEP4_DEFAULTS__) fillTep4Form({params: window.__TEP4_DEFAULTS__});
+}catch(e){}
+loadTep4();
 load(false);
 setInterval(()=>{ if(!applying) load(true); }, 15000);
 </script>

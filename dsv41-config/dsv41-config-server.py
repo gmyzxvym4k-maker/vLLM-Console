@@ -354,7 +354,10 @@ def container_cmdline():
                 d["dspark"] = str(cfg["num_speculative_tokens"])
         except ValueError:
             pass
-    else:
+    elif text:
+        # [stack-adapt-1126] 只有确实读到了 recipe 容器的命令行、且没有投机配置时
+        # 才记 0。容器不存在（例如现在由 TEP4 栈服务 8000）时不得伪造 dspark=0，
+        # 否则页面会凭空出现「DSpark 7→0」的假 pending。
         d["dspark"] = "0"
     return d, text
 
@@ -463,6 +466,10 @@ def diff_config():
     """Compare .env (next restart) with the running container's command line."""
     vals = current_values()
     rt = runtime_status()
+    # [stack-adapt-1126] recipe 容器不存在时（8000 由 TEP4 栈服务）没有可比对的
+    # 运行态，返回空而不是拿默认值编出差异。
+    if rt.get("container") in (None, "", "absent"):
+        return []
     live = rt["cmdline"]
     diffs = []
     pairs = [
@@ -1232,6 +1239,343 @@ def _variant_worker(key, restart=True):
 
 
 # ---------------------------------------------------------------- HTTP layer
+
+# ---------------------------------------------------------------- TEP4 满血部署
+# [tep4-card-1124] 独立于 recipe（dsv41-flash）的另一套运行栈：
+# canoziia/vllm-cmp170hx 的 TEP4 路线（原生 MXFP4/MXFP8 权重 + 6 个 native 内核 +
+# nvfp4_ds_mla KV + TP4/EP4）。本段只展示与启停，不写 recipe 的 .env。
+TEP4_CONTAINER = "dsv41-tep4"
+# [tep4-adapt-1126] 上一版指向 run-tep4.sh —— 那是旧镜像 localhost/vllm-main-sm80:
+# deepseek-v4.1-flash-tep4 的回滚脚本（legacy TEP4，无 LMCache、swa-bounded-replay
+# 默认开）。当前实际在跑的是 run-dsv41.sh（新镜像 vllm-sm80:latest + Pure TP4 +
+# params.json 驱动 + LMCache 挂载），卡片上点启停必须走它，否则会静默退回旧栈。
+TEP4_RUN_SCRIPT = "/media/ll/data/tep4/run-dsv41.sh"
+TEP4_ROLLBACK_SCRIPT = "/media/ll/data/tep4/run-tep4.sh"
+TEP4_PORT = 8000
+TEP4_LMCACHE_CONTAINER = "dsv41-lmcache"
+TEP4_LMCACHE_STATUS = "http://127.0.0.1:18556/status"
+
+TEP4_PARAMS = Path("/media/ll/data/tep4/params.json")
+TEP4_DEFAULTS = {
+    "PORT": 8000,
+    "SERVED_MODEL_NAME": "DeepSeek-V4.1-Flash",
+    "API_KEY": "3124",
+    "MODEL_PATH": "/models/DeepSeek-V4.1-Flash-1017",
+    "MAX_MODEL_LEN": 1048576,
+    # [tep4-adapt-1126] 缺省值对齐当前实际运行档（6 并发 / 180W），避免 params.json
+    # 缺键时把 32 并发、250W 当成默认值显示或写回。
+    "MAX_SEQS": 6,
+    "MAX_BATCHED": 3072,
+    "DSPARK": 5,
+    "KV_CACHE_GB": 2.2,
+    "POWER_LIMIT": 180,
+    "EXTRA_ARGS": "",
+}
+TEP4_RESERVED_PORTS = {8001, 8002, 8889, 5173, 9230}
+
+
+def _tep4_params():
+    out = dict(TEP4_DEFAULTS)
+    try:
+        raw = json.loads(TEP4_PARAMS.read_text(encoding="utf-8"))
+        for k in TEP4_DEFAULTS:
+            if k in raw and raw[k] is not None:
+                out[k] = raw[k]
+    except Exception:
+        pass
+    return out
+
+
+def _tep4_int(name, value, lo, hi, errors):
+    try:
+        n = int(str(value).strip())
+    except Exception:
+        errors.append("%s 必须是整数" % name)
+        return None
+    if n < lo or n > hi:
+        errors.append("%s 必须在 %d–%d 之间" % (name, lo, hi))
+        return None
+    return n
+
+
+def _tep4_save(values):
+    """Validate + persist the tunables. Returns (params, errors)."""
+    merged = _tep4_params()
+    errors = []
+    v = values or {}
+    if "PORT" in v:
+        n = _tep4_int("端口", v["PORT"], 1024, 65535, errors)
+        if n is not None:
+            if n in TEP4_RESERVED_PORTS:
+                errors.append("端口 %d 已被控制台/配置服务占用" % n)
+            merged["PORT"] = n
+    if "SERVED_MODEL_NAME" in v:
+        s = str(v["SERVED_MODEL_NAME"]).strip()
+        if not s or len(s) > 120 or not re.fullmatch(r"[A-Za-z0-9._/\-]+", s):
+            errors.append("模型名称只能包含字母、数字、. _ / - 且不超过 120 字符")
+        else:
+            merged["SERVED_MODEL_NAME"] = s
+    if "API_KEY" in v:
+        s = str(v["API_KEY"]).strip()
+        if s:
+            if len(s) > 200 or re.search(r"\s", s):
+                errors.append("API Key 不能包含空白且不超过 200 字符")
+            else:
+                merged["API_KEY"] = s
+    if "MODEL_PATH" in v:
+        s = str(v["MODEL_PATH"]).strip()
+        if not s.startswith("/") or len(s) > 300:
+            errors.append("模型路径必须是容器内绝对路径（/ 开头）")
+        else:
+            merged["MODEL_PATH"] = s
+    if "MAX_MODEL_LEN" in v:
+        n = _tep4_int("上下文", v["MAX_MODEL_LEN"], 8192, 1048576, errors)
+        if n is not None:
+            merged["MAX_MODEL_LEN"] = n
+    if "MAX_SEQS" in v:
+        n = _tep4_int("并发数", v["MAX_SEQS"], 1, 32, errors)
+        if n is not None:
+            merged["MAX_SEQS"] = n
+    if "MAX_BATCHED" in v:
+        n = _tep4_int("批量 Token", v["MAX_BATCHED"], 256, 8192, errors)
+        if n is not None:
+            merged["MAX_BATCHED"] = n
+    if "DSPARK" in v:
+        n = _tep4_int("DSpark", v["DSPARK"], 0, 7, errors)
+        if n is not None:
+            merged["DSPARK"] = n
+    if "POWER_LIMIT" in v:
+        n = _tep4_int("功耗上限", v["POWER_LIMIT"], 100, 300, errors)
+        if n is not None:
+            merged["POWER_LIMIT"] = n
+    if "KV_CACHE_GB" in v:
+        try:
+            f = float(str(v["KV_CACHE_GB"]).strip())
+        except Exception:
+            errors.append("KV 显存必须是数字（GB）")
+            f = None
+        if f is not None:
+            if f < 1.0 or f > 8.0:
+                errors.append("KV 显存必须在 1–8 GB/rank")
+            else:
+                merged["KV_CACHE_GB"] = round(f, 2)
+    if "EXTRA_ARGS" in v:
+        s = str(v["EXTRA_ARGS"]).strip()
+        if len(s) > 500:
+            errors.append("附加参数不超过 500 字符")
+        else:
+            merged["EXTRA_ARGS"] = s
+    if errors:
+        return merged, errors
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    try:
+        if TEP4_PARAMS.exists():
+            shutil.copy2(TEP4_PARAMS, TEP4_PARAMS.with_suffix(".json.bak-" + stamp))
+    except Exception:
+        pass
+    TEP4_PARAMS.parent.mkdir(parents=True, exist_ok=True)
+    tmp = TEP4_PARAMS.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(merged, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(TEP4_PARAMS)
+    return merged, []
+
+
+def _tep4_live_port(cfg=None):
+    cfg = cfg or {}
+    try:
+        return int(cfg.get("port") or _tep4_params().get("PORT") or 8000)
+    except Exception:
+        return 8000
+
+
+def _tep4_pending(cfg, params):
+    if not cfg:
+        return []
+    pairs = [
+        ("端口", "PORT", str(params.get("PORT", "")), cfg.get("port", "")),
+        ("模型名称", "SERVED_MODEL_NAME", str(params.get("SERVED_MODEL_NAME", "")), cfg.get("served", "")),
+        ("上下文", "MAX_MODEL_LEN", str(params.get("MAX_MODEL_LEN", "")), cfg.get("ctx", "")),
+        ("并发数", "MAX_SEQS", str(params.get("MAX_SEQS", "")), cfg.get("seqs", "")),
+        ("批量 Token", "MAX_BATCHED", str(params.get("MAX_BATCHED", "")), cfg.get("batched", "")),
+        ("DSpark", "DSPARK", str(params.get("DSPARK", "")), str(cfg.get("spec_k", ""))),
+        ("KV 显存", "KV_CACHE_GB", "%.2f" % float(params.get("KV_CACHE_GB", 0)), "%.2f" % (float(cfg.get("kvmem") or 0) / 1e9) if cfg.get("kvmem") else ""),
+        ("模型路径", "MODEL_PATH", str(params.get("MODEL_PATH", "")), cfg.get("model_path", "")),
+    ]
+    out = []
+    for label, key, want, live in pairs:
+        if live != "" and str(want) != str(live):
+            out.append({"label": label, "key": key, "saved": want, "live": live})
+    return out
+
+
+
+def _tep4_json_flag(text, flag):
+    m = re.search(re.escape(flag) + r"(?:\s+|=)(\{.*?\})(?=\s+--|\s*$)", text)
+    if not m:
+        return {}
+    try:
+        return json.loads(m.group(1))
+    except Exception:
+        return {}
+
+
+def _tep4_cmdline():
+    rc, out = run(["docker", "exec", TEP4_CONTAINER, "sh", "-c",
+                   "ps -eo args | grep 'vllm serve' | grep -v grep"], 8)
+    text = out.splitlines()[0] if rc == 0 and out.strip() else ""
+    if not text:
+        return {}, ""
+
+    def flag(name):
+        m = re.search(re.escape(name) + r"(?:\s+|=)(\S+)", text)
+        return m.group(1) if m else ""
+
+    spec = _tep4_json_flag(text, "--speculative-config")
+    comp = _tep4_json_flag(text, "--compilation-config")
+    engram = _tep4_json_flag(text, "--engram-config")
+    mm = re.search(r"vllm serve\s+(\S+)", text)
+    cfg = {
+        "model_path": mm.group(1) if mm else "",
+        "served": flag("--served-model-name"),
+        "port": flag("--port"),
+        "tp": flag("--tensor-parallel-size"),
+        "pp": flag("--pipeline-parallel-size"),
+        "dcp": flag("--decode-context-parallel-size"),
+        "ep": "--enable-expert-parallel" in text,
+        "ctx": flag("--max-model-len"),
+        "seqs": flag("--max-num-seqs"),
+        "batched": flag("--max-num-batched-tokens"),
+        "kvmem": flag("--kv-cache-memory"),
+        "spec_method": spec.get("method", ""),
+        "spec_k": spec.get("num_speculative_tokens"),
+        "engram": bool(engram.get("cpu_offload")),
+        "graph": comp.get("max_cudagraph_capture_size"),
+    }
+    return cfg, text
+
+
+def _tep4_metrics(port=8000):
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:%d/metrics" % port, timeout=5) as r:
+            text = r.read().decode("utf-8", "replace")
+    except Exception:
+        return {}
+    out = {}
+    m = re.search(r'kv_cache_size_tokens="?(\d+)', text)
+    if m:
+        out["kv_tokens"] = int(m.group(1))
+    m = re.search(r'num_gpu_blocks="?(\d+)', text)
+    if m:
+        out["kv_blocks"] = int(m.group(1))
+    m = re.search(r'num_requests_running\{[^}]*\}\s+([0-9.]+)', text)
+    if m:
+        out["running"] = float(m.group(1))
+    return out
+
+
+def _live_stack():
+    """Which stack is actually serving :8000 — 'tep4' or 'recipe'.
+
+    The recipe card (配置编辑/默认启动/权重变体) only drives dsv41-flash; when the
+    tep4 container is the one running, the page must say so instead of pretending
+    the recipe's .env is live.
+    """
+    rc, out = run(["docker", "inspect", "-f", "{{.State.Status}}", TEP4_CONTAINER], 5)
+    if rc == 0 and out.strip() == "running":
+        return "tep4"
+    return "recipe"
+
+
+def _tep4_lmcache():
+    """CPU 二级缓存（LMCache L1）真值：容量/已用/健康。读不到返回 None。"""
+    try:
+        code, data = http_json(TEP4_LMCACHE_STATUS, timeout=3)
+        if code != 200 or not isinstance(data, dict):
+            return None
+        sm = data.get("storage_manager") or {}
+        l1 = sm.get("l1_manager") or {}
+        total = int(l1.get("memory_total_bytes") or 0)
+        used = int(l1.get("memory_used_bytes") or 0)
+        return {
+            "healthy": bool(data.get("is_healthy")),
+            "capacity_gb": round(total / 1073741824, 2) if total else None,
+            "used_gb": round(used / 1073741824, 2) if total else None,
+            "objects": l1.get("total_object_count"),
+            "l2_adapters": (sm.get("store_controller") or {}).get("num_l2_adapters"),
+            "chunk_size": data.get("chunk_size"),
+        }
+    except Exception:
+        return None
+
+
+def tep4_status():
+    status, started, image = "absent", "", ""
+    rc, out = run(["docker", "inspect", "-f",
+                   "{{.State.Status}}|{{.State.StartedAt}}|{{.Config.Image}}",
+                   TEP4_CONTAINER], 6)
+    if rc == 0 and out.strip():
+        parts = (out.strip().split("|") + ["", "", ""])[:3]
+        status, started, image = parts
+    cfg, cmdline = _tep4_cmdline() if status == "running" else ({}, "")
+    port = _tep4_live_port(cfg)
+    key = _tep4_params().get("API_KEY", "") or parse_env().get("API_KEY", "")
+    hcode, _ = http_json("http://127.0.0.1:%d/health" % port, timeout=3)
+    mcode, models = http_json("http://127.0.0.1:%d/v1/models" % port, key, 4)
+    live_model, live_len = "", ""
+    if models.get("data"):
+        live_model = models["data"][0].get("id", "")
+        live_len = str(models["data"][0].get("max_model_len", ""))
+    metrics = _tep4_metrics(port) if status == "running" else {}
+    gpus = []
+    rc2, gpu = run(["nvidia-smi", "--query-gpu=index,memory.used,temperature.gpu,"
+                    "power.draw,power.limit", "--format=csv,noheader"], 8)
+    if rc2 == 0:
+        for line in gpu.strip().splitlines():
+            p = [x.strip() for x in line.split(",")]
+            if len(p) >= 5:
+                gpus.append({"index": p[0], "mem": p[1], "temp": p[2],
+                             "power": p[3], "limit": p[4]})
+    params = _tep4_params()
+    pending = _tep4_pending(cfg, params)
+    if gpus:
+        try:
+            live_p = float(gpus[0]["limit"].split()[0])
+            want_p = float(params.get("POWER_LIMIT", live_p))
+            if abs(live_p - want_p) > 0.5:
+                pending.append({"label": "功耗上限", "key": "POWER_LIMIT",
+                                "saved": ("%g" % want_p), "live": ("%g" % live_p)})
+        except Exception:
+            pass
+    shown = dict(params)
+    if shown.get("API_KEY"):
+        shown["API_KEY"] = "******"
+    return {
+        "lmcache": _tep4_lmcache(), "extra_args": _tep4_params().get("EXTRA_ARGS", ""),
+        "launcher": TEP4_RUN_SCRIPT,
+        "container": TEP4_CONTAINER, "container_status": status,
+        "started_at": started[:19], "image": image, "service_port": port,
+        "health": hcode, "models_http": mcode,
+        "model": live_model or cfg.get("served", ""),
+        "max_model_len": live_len or cfg.get("ctx", ""),
+        "kv_tokens": metrics.get("kv_tokens"),
+        "kv_blocks": metrics.get("kv_blocks"),
+        "running": metrics.get("running"),
+        "config": cfg, "cmdline": cmdline[:1600], "gpus": gpus,
+        "params": shown, "pending": pending,
+        "checked_at": datetime.now().strftime("%H:%M:%S"),
+    }
+def _tep4_worker(action):
+    if action == "start":
+        run(["bash", TEP4_RUN_SCRIPT], 180)
+    elif action == "stop":
+        run(["docker", "stop", "-t", "90", TEP4_CONTAINER], 200)
+    elif action == "restart":
+        run(["docker", "stop", "-t", "90", TEP4_CONTAINER], 200)
+        run(["bash", TEP4_RUN_SCRIPT], 180)
+    elif action == "rollback":
+        run(["bash", TEP4_ROLLBACK_SCRIPT], 200)
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "dsv41-config/1.0"
 
@@ -1295,14 +1639,21 @@ class Handler(BaseHTTPRequestHandler):
         self._access("GET", path)
         if path in ("/", "/index.html"):
             try:
-                return self._send(200, PAGE_FILE.read_bytes(), "text/html; charset=utf-8")
+                html = PAGE_FILE.read_text(encoding="utf-8")
+                defaults = dict(_tep4_params())
+                defaults.pop("API_KEY", None)
+                inject = ("<script>window.__TEP4_DEFAULTS__="
+                          + json.dumps(defaults, ensure_ascii=False) + ";</script>")
+                html = html.replace("<body>", "<body>\n" + inject, 1)
+                return self._send(200, html, "text/html; charset=utf-8")
             except Exception as exc:
                 return self._send(500, {"ok": False, "error": str(exc)})
         if path == "/api/config":
             vals = current_values()
             masked = masked_values()
             return self._send(200, {
-                "ok": True, "values": masked, "has_api_key": bool(vals["API_KEY"]),
+                "ok": True, "live_stack": _live_stack(), "values": masked,
+                "has_api_key": bool(vals["API_KEY"]),
                 "readonly": {k: parse_env().get(k, "") for k in READONLY_KEYS},
                 "meta": EDITABLE, "default_ctx": DEFAULT_CTX, "native_ctx": NATIVE_CTX,
                 "ctx_presets": CTX_PRESETS, "kv_cache_tokens": kv_cache_tokens(),
@@ -1312,6 +1663,8 @@ class Handler(BaseHTTPRequestHandler):
                 "defaults": default_summary(),
                 "apply": apply_status(),
             })
+        if path == "/api/tep4":
+            return self._send(200, {"ok": True, "tep4": tep4_status()})
         if path == "/api/status":
             return self._send(200, {"ok": True, "runtime": runtime_status(force=True),
                                    "pending": diff_config(), "apply": apply_status(),
@@ -1345,7 +1698,8 @@ class Handler(BaseHTTPRequestHandler):
         path = self.path.split("?")[0]
         self._access("POST", path)
         if path not in ("/api/config", "/api/defaults", "/api/apply",
-                        "/api/service", "/api/rollback", "/api/variants"):
+                        "/api/service", "/api/rollback", "/api/variants",
+                        "/api/tep4"):
             return self._send(404, {"ok": False, "error": "not found"})
         body = self._body()
         if body is None:
@@ -1354,6 +1708,86 @@ class Handler(BaseHTTPRequestHandler):
         preview_only = path == "/api/config" and bool(body.get("preview"))
         if not preview_only and not self._authorized():
             return self._send(401, {"ok": False, "error": "管理密钥不正确（与当前 API Key 相同）"})
+
+        if path == "/api/tep4":
+            action = str(body.get("action", "")).strip()
+            allowed = ("start", "stop", "restart", "rollback", "save", "save_apply", "power", "from_running")
+            if action not in allowed:
+                return self._send(400, {"ok": False,
+                    "error": "action 只能是 " + " / ".join(allowed)})
+            if action == "from_running":
+                st = tep4_status()
+                cfg = st.get("config") or {}
+                if st.get("container_status") != "running" or not cfg:
+                    return self._send(409, {"ok": False,
+                        "error": "TEP4 未运行，无法从运行中参数填充"})
+                vals = {}
+                pairs = {
+                    "PORT": cfg.get("port"),
+                    "SERVED_MODEL_NAME": cfg.get("served"),
+                    "MODEL_PATH": cfg.get("model_path"),
+                    "MAX_MODEL_LEN": cfg.get("ctx"),
+                    "MAX_SEQS": cfg.get("seqs"),
+                    "MAX_BATCHED": cfg.get("batched"),
+                    "DSPARK": cfg.get("spec_k"),
+                    "GRAPH_CAPTURE": cfg.get("graph"),
+                }
+                for k, v in pairs.items():
+                    if v not in (None, ""):
+                        vals[k] = v
+                try:
+                    if cfg.get("kvmem"):
+                        vals["KV_CACHE_GB"] = round(float(cfg["kvmem"]) / 1e9, 2)
+                except Exception:
+                    pass
+                try:
+                    if st.get("gpus"):
+                        vals["POWER_LIMIT"] = int(round(float(st["gpus"][0]["limit"].split()[0])))
+                except Exception:
+                    pass
+                merged, errs = _tep4_save(vals)
+                if errs:
+                    return self._send(400, {"ok": False, "errors": errs,
+                                            "error": "；".join(errs)})
+                return self._send(200, {"ok": True, "action": "from_running",
+                                        "filled": vals, "tep4": tep4_status()})
+            if action in ("save", "save_apply"):
+                merged, errs = _tep4_save(body.get("values") or {})
+                if errs:
+                    return self._send(400, {"ok": False, "errors": errs,
+                                            "error": "；".join(errs)})
+                if action == "save_apply":
+                    threading.Thread(target=_tep4_worker, args=("restart",),
+                                     daemon=True).start()
+                return self._send(200, {"ok": True, "action": action,
+                                        "params": {k: ("******" if k == "API_KEY" and v else v)
+                                                   for k, v in merged.items()},
+                                        "tep4": tep4_status()})
+            if action == "power":
+                try:
+                    watts = int(str(body.get("power", "")).strip())
+                except Exception:
+                    return self._send(400, {"ok": False, "error": "功耗必须是整数"})
+                if watts < 100 or watts > 300:
+                    return self._send(400, {"ok": False, "error": "功耗必须在 100–300 W"})
+                rc1, out1 = run(["sudo", "-n", "/usr/local/bin/gpu-ctl", "pl",
+                                 str(watts), "all"], 30)
+                rc2, out2 = run(["sudo", "-n", "/usr/local/bin/gpu-ctl", "persist-pl",
+                                 str(watts)], 30)
+                if rc1 != 0:
+                    return self._send(500, {"ok": False,
+                                            "error": "设置功耗失败：%s" % (out1 or out2)[-300:]})
+                merged, _ = _tep4_save({"POWER_LIMIT": watts})
+                return self._send(200, {"ok": True, "power": watts,
+                                        "persist": rc2 == 0,
+                                        "tep4": tep4_status()})
+            st = tep4_status()["container_status"]
+            if action == "start" and st == "running":
+                return self._send(409, {"ok": False, "error": "TEP4 容器已在运行"})
+            if action == "stop" and st != "running":
+                return self._send(409, {"ok": False, "error": "TEP4 容器当前未运行（%s）" % st})
+            threading.Thread(target=_tep4_worker, args=(action,), daemon=True).start()
+            return self._send(200, {"ok": True, "action": action, "tep4": tep4_status()})
 
         if path == "/api/config":
             clean, errors = validate(body.get("values", body))

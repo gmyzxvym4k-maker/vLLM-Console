@@ -4081,15 +4081,21 @@ async function _doRefreshDashboard() {
                         else _koVal.innerHTML = '已启用<span class="metric-item-unit"> 容量未知</span>';
                     }
                     if (_koHint) {
-                        const _hp = _isSimple ? ['SimpleCPU档'] : [_rTag + ' ' + _pct + '%'];
+                        // [kvoff-lmcache 1126] LMCache 独立 server 内存档：档名按连接器真值显示，
+                        // 不再误标 SimpleCPU。容量主值（_koVal）用后端读到的 L1 GiB 真值。
+                        const _isLm = _koPorts.every(p => p.metric_kind === 'lmcache');
+                        const _hp = _isLm ? ['LMCache 内存档']
+                            : _isSimple ? ['SimpleCPU档'] : [_rTag + ' ' + _pct + '%'];
                         if (_qry > 0) _hp.push('查 ' + _koFmt(_qry) + '/中 ' + _koFmt(_hit));
                         else if (_ext > 0) _hp.push('命中 ' + _koFmt(_ext) + ' tok');
-                        if (!_isSimple) _hp.push('存 ' + _sto.toFixed(1) + ' GiB');
+                        if (!_isSimple && !_isLm) _hp.push('存 ' + _sto.toFixed(1) + ' GiB');
                         _koHint.textContent = _hp.join(' · ');
                     }
                     _koCard.title = _koPorts.map(p => {
                         const _k = p.metric_kind || 'fill';
-                        const _stat = _k === 'simple'
+                        const _stat = _k === 'lmcache'
+                            ? '容量 ' + (p.capacity_gb || 0).toFixed(0) + ' GiB · LMCache 独立 server 的 L1 内存档（memory_total_bytes 真值，/status 读取；匿名主机内存，不进 /dev/shm）'
+                            : _k === 'simple'
                             ? '容量 ' + (p.capacity_gb || 0).toFixed(0) + ' GiB · SimpleCPU 锁页池（匿名主机内存·启动即满配，不进 /dev/shm）'
                                 + (p.simple_pinned_gb != null ? ' · 在飞/命中钉住 ' + p.simple_pinned_gb.toFixed(2) + ' GiB' : '（在飞钉住指标待控制台下次重启接入）')
                             : _k === 'fill'

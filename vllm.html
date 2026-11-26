@@ -324,7 +324,11 @@ function renderInstance(inst, mt, params, kvDet) {
       // 那 0.7 GiB 是 NCCL psm_* 共享段等杂项（近恒定），与缓存池无关；拿它显示"驻留"并除容量
       // 得"容量占用"都是错的。simple 口径主值改按源码判据显示"锁页池·启动即满配"（整机内存
       // 228/252 GiB 与满配吻合），缓存已存数据量上游无 gauge → 如实不显示。
-      var _isSimple = kd.metric_kind === 'simple';
+      // [kvoff-lmcache 1126] LMCache 独立 server 内存档：与 SimpleCPU 同属「匿名主机内存、
+      // 不进 /dev/shm、上游无已存量 gauge」，共用「不显示误导性驻留/存/钉住」口径；
+      // 档名单独区分（_isLm），容量取后端 /status L1 真值。
+      var _isLm = kd.metric_kind === 'lmcache';
+      var _isSimple = kd.metric_kind === 'simple' || _isLm;
       var _resGb = _isSimple ? null : kd.resident_gb;
       var _resPct = (_capGb > 0 && _resGb != null) ? (_resGb / _capGb * 100) : null;
       var _hitPct = (kd.hit_rate != null) ? kd.hit_rate : (extRate != null ? extRate * 100 : null);
@@ -332,7 +336,10 @@ function renderInstance(inst, mt, params, kvDet) {
       html += '<div style="display:flex;gap:18px;flex-wrap:wrap;font-size:12px;margin-bottom:8px">'
         + '<span>容量 <b class="mono">' + (_capGb != null ? _capGb.toFixed(0) + ' GiB' : '--') + '</b></span>'
         + (_isSimple
-            ? '<span title="SimpleCPUOffloadConnector 池按源码（worker.py：torch.zeros 整池分配 + cudaHostRegister 锁页）启动即物理占满容量，且不走 /dev/shm；上游无「已存缓存数据量」gauge，缓存效果看命中率">驻留 <b class="mono">锁页池 · 启动即满配</b></span>'
+            ? '<span title="' + (_isLm
+                ? 'LMCache 独立 server 的 L1 内存档（/status memory_total_bytes 真值）：匿名主机内存，不进 /dev/shm；上游无「已存缓存数据量」gauge，缓存效果看命中率'
+                : 'SimpleCPUOffloadConnector 池按源码（worker.py：torch.zeros 整池分配 + cudaHostRegister 锁页）启动即物理占满容量，且不走 /dev/shm；上游无「已存缓存数据量」gauge，缓存效果看命中率')
+              + '">驻留 <b class="mono">' + (_isLm ? 'L1 内存池 · 独立 server' : '锁页池 · 启动即满配') + '</b></span>'
             : '<span>驻留 <b class="mono">' + _fmtGb(_resGb) + (kd.resident_src === 'tmpfs' ? '（/dev/shm 实测）' : (kd.resident_src === 'metric' ? '（指标）' : '')) + '</b></span>')
         + (_capGb > 0 && _resPct != null ? '<span>容量占用 <b class="mono">' + _resPct.toFixed(1) + '%</b></span>' : '')
         + '<span>档内命中率 <b class="mono" style="color:' + (_hitPct > 0 ? 'var(--green)' : 'var(--orange)') + '">' + (_hitPct != null ? _hitPct.toFixed(1) + '%' : '--') + '</b></span>'
@@ -387,14 +394,16 @@ function renderInstance(inst, mt, params, kvDet) {
       // 口径脚注
       html += '<div class="sub" style="font-size:11px;color:var(--text-tertiary);margin-top:6px">'
         + '查询/命中 = vllm:external_prefix_cache_{queries,hits}_total（自引擎启动累计）；'
-        + (_isSimple
+        + (_isLm
+            ? 'LMCache 内存档 = 独立 lmcache server 的 L1 内存池，容量取 /status 的 memory_total_bytes 真值，匿名主机内存、不进 /dev/shm——上游无「已存缓存量」gauge，缓存效果看命中率；'
+            : _isSimple
             ? 'SimpleCPU 池 = 锁页匿名主机内存（torch.zeros 整池 + cudaHostRegister），启动即物理满配、不进 /dev/shm——tmpfs 那 ~0.7 GiB 是 NCCL 共享段等杂项；'
                 + (kd.simple_pinned_gb != null
                     ? '在飞钉住 = simple_kv_offload_used_blocks（被在飞传输/命中钉住的块，官方口径不含可驱逐缓存块，≠已存数据量——上游无「已存量」gauge，缓存效果看命中率与回载 token）；'
                     : '上游无「已存缓存量」gauge（在飞钉住族 simple_kv_offload_used_blocks 待控制台下次重启接入），缓存效果看命中率与回载 token；')
             : '驻留 = /dev/shm（tmpfs）实测已用，本机 tmpfs 仅此档使用（单实例口径）；在飞钉住 = cpu_cache_usage_perc（被在飞传输占住的比例，非驻留量）；')
         + '速率 = ' + (kd.rates ? kd.rates.window_s.toFixed(1) : '6.0') + 's 滑窗差值。'
-        + (_isSimple ? 'SimpleCPU 档的写入字节不经指标暴露，累计存入列如实显示 --。' : '')
+        + (_isSimple ? '本档的写入字节不经指标暴露，累计存入列如实显示 --。' : '')
         + '</div>';
     } else if (kd && !kd.enabled) {
       html += '<div style="font-size:12px;line-height:1.7;color:var(--text-secondary)">'

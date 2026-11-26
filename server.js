@@ -2180,9 +2180,39 @@ function perPortCacheStats() {
   return out;
 }
 
+// [kvoff-lmcache 1126] LMCache 独立 server 的 L1 内存档容量（字节）。
+// LMCache 走独立进程 + --kv-transfer-config LMCacheMPConnector，容量参数（--l1-size-gb）
+// 在 lmcache server 的 cmdline，vLLM 实例 cmdline 里没有容量字样 → 老口径读成 null →
+// 仪表盘「容量未知」。真值取 lmcache server /status 的 storage_manager.l1_manager.
+// memory_total_bytes（= 配置 L1 大小，实测 34359738368 = 32GiB）。60s 缓存 + 2s 超时，
+// 只在本机 127.0.0.1:18556，读不到返回 0（不阻塞、不影响其它连接器口径）。
+function lmcacheL1Bytes() {
+  try {
+    const now = Date.now();
+    if (global.__lmcacheL1 && now - global.__lmcacheL1.t < 60000) return global.__lmcacheL1.b;
+    const out = require('child_process').execSync(
+      `curl -s --max-time 2 http://127.0.0.1:18556/status 2>/dev/null || true`,
+      { encoding: 'utf8', timeout: 3000 }
+    ).toString();
+    let b = 0;
+    if (out) {
+      try {
+        const st = JSON.parse(out);
+        const l1 = st && st.storage_manager && st.storage_manager.l1_manager;
+        b = (l1 && (l1.memory_total_bytes || l1.memory_configured_bytes)) || 0;
+      } catch (e) {}
+    }
+    global.__lmcacheL1 = { t: now, b };
+    return b;
+  } catch (err) { return 0; }
+}
+// 该 vLLM 实例是否挂了 LMCacheMPConnector（cmdline 有 LMCache 字样 = LMCache 内存档）。
+function isLmcacheConnector(cmd) { return /LMCacheMPConnector|lmcache\.mp\.|lmcache\.integration\.vllm/i.test(cmd || ''); }
+
 // [kvoff-display 09-22] 从实例 cmdline 提取 CPU KV 二级缓存容量（--kv-transfer-config 的
 // cpu_bytes_to_use，单位字节）。chroot 内进程属 root，但 /proc/<pid>/cmdline 全局可读。
 // 60s 缓存（实例重启后 cmdline 变化会在下一周期反映）。
+// [kvoff-lmcache 1126] 读不到且实例是 LMCache 连接器 → 回落 lmcache server /status 的 L1 容量。
 function kvOffloadCapacityBytes(pid) {
   try {
     const now = Date.now();
@@ -2194,6 +2224,8 @@ function kvOffloadCapacityBytes(pid) {
     let b = mm ? parseInt(mm[1], 10) : 0;
     // [kvoff-simple 0927] 官方 SimpleCPUOffloadConnector：容量走 --kv-offloading-size <GiB>
     if (!b) { const ms = cmd.match(/--kv-offloading-size\s+(\d+(?:\.\d+)?)/); if (ms) b = Math.round(parseFloat(ms[1]) * 1073741824); }
+    // [kvoff-lmcache 1126] LMCache 内存档：容量在独立 lmcache server，不在 vLLM cmdline
+    if (!b && isLmcacheConnector(cmd)) b = lmcacheL1Bytes();
     global.__kvOffCap.set(pid, { t: now, b });
     return b;
   } catch (err) { return 0; }
@@ -2229,6 +2261,12 @@ function kvOffloadPortsInfo() {
     for (const inst of listVllmInstances()) {
       const tk = global.__tokTickers && global.__tokTickers.get(inst.port);
       const kv = tk && tk.kvOffload;
+      // [kvoff-lmcache 1126] LMCache 内存档：cmdline 挂 LMCacheMPConnector，指标族只有
+      // external_prefix_cache_*（无 kv_offload_*）→ ticker 误判成 simple（SimpleCPU）。
+      // 这里按连接器真值纠正档位为 lmcache，容量走 lmcache server /status 的 L1。
+      let instCmd = '';
+      try { instCmd = cmdNorm(fs.readFileSync(`/proc/${inst.pid}/cmdline`, 'utf8').replace(/\0/g, ' ')); } catch (e) {}
+      const isLm = isLmcacheConnector(instCmd);
       const capBytes = kvOffloadCapacityBytes(inst.pid);
       out.push({
         port: inst.port,
@@ -2239,7 +2277,8 @@ function kvOffloadPortsInfo() {
         // （引擎加载窗口内指标尚未暴露，但配置已定 → 前端显示「已启用 · 等待指标」）
         enabled: !!(kv || capBytes),
         // [kvoff-0300 0930] fill=旧栈真实驻留占比；usage=新栈「被在飞传输钉住」占比
-        metric_kind: kv ? (kv.metricKind || 'fill') : null,
+        // [kvoff-lmcache 1126] lmcache=LMCache 独立 server 内存档（容量/L1 真值在 /status）
+        metric_kind: isLm ? 'lmcache' : (kv ? (kv.metricKind || 'fill') : null),
         capacity_gb: capBytes ? +(capBytes / gib).toFixed(2) : null,
         // usage 口径换算成 GiB 会冒充驻留量 → 只有 fill 口径才给 fill_gb
         fill_gb: (capBytes && kv && kv.metricKind !== 'usage') ? +(kv.fillPerc * capBytes / gib).toFixed(2) : null,
@@ -2311,14 +2350,19 @@ function kvDetailInfo(portFilter) {
       }, () => {}));
       const tk = global.__tokTickers && global.__tokTickers.get(inst.port);
       const kv = tk && tk.kvOffload;
+      // [kvoff-lmcache 1126] LMCache 内存档：cmdline 挂 LMCacheMPConnector，指标族只有
+      // external_prefix_cache_*（无 kv_offload_*）→ ticker 误判成 simple。按连接器真值纠正。
+      let instCmd = '';
+      try { instCmd = fs.readFileSync(`/proc/${inst.pid}/cmdline`, 'utf8').replace(/\0/g, ' '); } catch (e) {}
+      const isLm = isLmcacheConnector(instCmd);
       const capBytes = kvOffloadCapacityBytes(inst.pid);
       // connector 类型：cmdline 有 --kv-offloading-size → SimpleCPU；有 cpu_bytes_to_use → 经典 OffloadingConnector
       let connector = null;
-      try {
-        const cmd = fs.readFileSync(`/proc/${inst.pid}/cmdline`, 'utf8').replace(/\0/g, ' ');
-        if (/--kv-offloading-size/.test(cmd)) connector = 'SimpleCPUOffloadConnector';
-        else if (/cpu_bytes_to_use/.test(cmd)) connector = 'OffloadingConnector';
-      } catch (e) {}
+      if (isLm) connector = 'LMCacheMPConnector';
+      else {
+        if (/--kv-offloading-size/.test(instCmd)) connector = 'SimpleCPUOffloadConnector';
+        else if (/cpu_bytes_to_use/.test(instCmd)) connector = 'OffloadingConnector';
+      }
       if (!connector && kv) connector = (kv.metricKind === 'simple') ? 'SimpleCPUOffloadConnector' : 'OffloadingConnector';
       // 驻留真值：/dev/shm（整机 tmpfs，单实例口径）
       const shm = kvOffloadShmUsage();
@@ -2349,18 +2393,18 @@ function kvDetailInfo(portFilter) {
       Object.assign(rec, {
         enabled: !!(kv || capBytes),
         connector,
-        metric_kind: kv ? (kv.metricKind || 'fill') : null,
+        metric_kind: isLm ? 'lmcache' : (kv ? (kv.metricKind || 'fill') : null),
         capacity_gb: capBytes ? +(capBytes / gib).toFixed(2) : null,
         // 驻留：fill 口径有真实驻留 GiB；usage 口径（经典连接器走 tmpfs）用实测（单实例）；
         // [kvoff-simple-metric 1017] simple 口径（SimpleCPU）池=锁页匿名内存不进 /dev/shm，
         // tmpfs 值与它无关（10-17 实锤：恒 0.7GiB 的 NCCL psm_* 杂项）→ 绝不回落 tmpfs；
-        // 真实可得的只有「在飞/命中钉住块数」（官方 used_blocks，evictable 缓存块不计入）
-        // → 换算 GiB 单列 simple_pinned_gb，resident_gb 如实 null。
+        // [kvoff-lmcache 1126] lmcache 内存池走独立 server 的匿名内存，同样不进 /dev/shm →
+        // 与 simple 一样不得回落 tmpfs；已存数据量上游无 gauge，resident_gb 如实 null。
         resident_gb: (kv && kv.metricKind === 'fill' && capBytes) ? +(kv.fillPerc * capBytes / gib).toFixed(2)
-          : (kv && kv.metricKind === 'simple') ? null
+          : (isLm || (kv && kv.metricKind === 'simple')) ? null
           : (shm ? +shm.used_gb.toFixed(2) : null),
         resident_src: (kv && kv.metricKind === 'fill') ? 'metric'
-          : (kv && kv.metricKind === 'simple') ? 'none' : (shm ? 'tmpfs' : null),
+          : (isLm || (kv && kv.metricKind === 'simple')) ? 'none' : (shm ? 'tmpfs' : null),
         simple_pinned_gb: (kv && kv.metricKind === 'simple' && kv.simpleUsedBlocks != null && kv.simpleCapBlocks > 0 && capBytes)
           ? +(kv.simpleUsedBlocks * capBytes / kv.simpleCapBlocks / gib).toFixed(3) : null,
         simple_used_blocks: (kv && kv.metricKind === 'simple') ? kv.simpleUsedBlocks : null,

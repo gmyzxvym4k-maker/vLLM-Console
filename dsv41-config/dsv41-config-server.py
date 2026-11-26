@@ -1541,10 +1541,10 @@ def _tep4_replay(cmdline, mounts=None):
 
 
 def _tep4_lmcache_patch(mounts=None):
-    """[lmreport-1126] LMCache request-level KV failure reporting patch."""
-    patch = "/media/ll/data/tep4/patches/lmcache_mp_connector.py"
-    target = ("/usr/local/lib/python3.12/dist-packages/lmcache/integration/"
-              "vllm/lmcache_mp_connector.py")
+    """[schedfix-1126] scheduler-side LMCache load-failure recovery patch."""
+    patch = "/media/ll/data/tep4/patches/scheduler.py"
+    target = ("/usr/local/lib/python3.12/dist-packages/vllm/v1/core/sched/"
+              "scheduler.py")
     mounted = (patch, target) in (mounts if mounts is not None else _tep4_mounts())
     return {
         "patch_file": Path(patch).is_file(),

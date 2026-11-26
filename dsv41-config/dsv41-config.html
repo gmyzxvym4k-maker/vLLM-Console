@@ -908,7 +908,7 @@ function renderTep4(t){
     // [lmreport-1126] LMCache 失败重算补丁的挂载状态。
     ['缓存补丁', (()=>{ const p=t.lmcache_patch||{};
         if(t.container_status!=='running') return '未运行';
-        if(p.active) return 'LMCache 失败重算补丁已挂载';
+        if(p.active) return 'LMCache 失败降级补丁已挂载';
         return p.patch_file ? '补丁文件存在但未挂载' : '补丁文件缺失';
       })()],
     ['功耗上限', g || '—'],

@@ -39,6 +39,9 @@ CMD=(docker run -d --name "$NAME" --gpus all --ipc=host --network host --user 0:
   -e PYTHONPATH=/opt/assembly/engine
   -e VLLM_PLUGINS=dsh_vllm_logger
   -e DSH_ENGINE_PORT="$PORT"
+  -e DSH_REQUEST_TRACE_FILE=/root/.cache/dsh-vllm-logger/request-traces.jsonl
+  -e DSH_LIVE_PREFILL_FILE=/root/.cache/dsh-vllm-logger/vllm-live-prefill.jsonl
+  -e DSH_LIVE_STREAM_FILE=/root/.cache/dsh-vllm-logger/vllm-live-stream.jsonl
   -e VLLM_WORKER_MULTIPROC_METHOD=spawn
   -e VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=64
   -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:False
@@ -56,6 +59,8 @@ CMD=(docker run -d --name "$NAME" --gpus all --ipc=host --network host --user 0:
   -v /home/ll/dsv41-flash-cmp170hx-recipe/cache:/cache
   -v /home/ll/dsv41-flash-cmp170hx-recipe/dsh-logger-pkg/dsh_vllm_logger:/opt/venv/lib/python3.12/site-packages/dsh_vllm_logger:ro
   -v /home/ll/dsv41-flash-cmp170hx-recipe/dsh-logger-pkg/dsh_vllm_logger-0.1.0.dist-info:/opt/venv/lib/python3.12/site-packages/dsh_vllm_logger-0.1.0.dist-info:ro
+  -v /home/ll/dsv41-flash-cmp170hx-recipe/rt-patch:/opt/assembly/plugin-rt:ro
+  -v /home/ll/dsv41-flash-cmp170hx-recipe/rt-patch/dsh-rtpatch.pth:/opt/venv/lib/python3.12/site-packages/dsh-rtpatch.pth:ro
   --entrypoint /opt/venv/bin/vllm
   "$IMAGE" serve "$MODEL_PATH"
   --host=0.0.0.0 --port="$PORT"

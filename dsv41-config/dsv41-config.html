@@ -905,6 +905,12 @@ function renderTep4(t){
         const mismatch = (r.saved_enabled !== r.enabled) ? ' · 保存值与运行值不一致' : '';
         return (r.enabled ? '已启用' : '已关闭') + ' · ' + patch + mismatch;
       })()],
+    // [lmreport-1126] LMCache 失败重算补丁的挂载状态。
+    ['缓存补丁', (()=>{ const p=t.lmcache_patch||{};
+        if(t.container_status!=='running') return '未运行';
+        if(p.active) return 'LMCache 失败重算补丁已挂载';
+        return p.patch_file ? '补丁文件存在但未挂载' : '补丁文件缺失';
+      })()],
     ['功耗上限', g || '—'],
     ['显存 / 温度', (t.gpus||[]).map(x=>x.mem+' '+x.temp+'°C').join(' | ') || '—'],
   ];

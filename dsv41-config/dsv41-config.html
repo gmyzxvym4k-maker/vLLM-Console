@@ -898,6 +898,13 @@ function renderTep4(t){
           + (m.used_gb!=null? m.used_gb : '—') + ' GiB · L2 adapter ' + (m.l2_adapters!=null? m.l2_adapters : '—');
       })()],
     ['启动脚本', (t.launcher||'—')],
+    // [replaypatch-1126] SWA replay 与 MoEOutput 补丁的显式状态。
+    ['SWA replay', (()=>{ const r=t.replay||{};
+        if(t.container_status!=='running') return '未运行';
+        const patch = r.patch_mounted ? 'MoEOutput 补丁已挂载' : 'MoEOutput 补丁未挂载';
+        const mismatch = (r.saved_enabled !== r.enabled) ? ' · 保存值与运行值不一致' : '';
+        return (r.enabled ? '已启用' : '已关闭') + ' · ' + patch + mismatch;
+      })()],
     ['功耗上限', g || '—'],
     ['显存 / 温度', (t.gpus||[]).map(x=>x.mem+' '+x.temp+'°C').join(' | ') || '—'],
   ];

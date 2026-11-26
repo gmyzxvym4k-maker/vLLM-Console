@@ -1508,6 +1508,34 @@ def _tep4_lmcache():
         return None
 
 
+def _tep4_replay(cmdline):
+    """[replaypatch-1126] SWA bounded replay + MoEOutput patch state."""
+    patch = "/media/ll/data/tep4/patches/decoder_replay_layers.py"
+    target = ("/usr/local/lib/python3.12/dist-packages/vllm/models/"
+              "deepseek_v41/decoder_replay_layers.py")
+    live = "--no-swa-bounded-replay" not in (cmdline or "")
+    saved = "--no-swa-bounded-replay" not in str(
+        _tep4_params().get("EXTRA_ARGS", ""))
+    mounted = False
+    rc, mounts = run(["docker", "inspect", "-f",
+                      '{{range .Mounts}}{{println .Source "|" .Destination}}{{end}}',
+                      TEP4_CONTAINER], 6)
+    if rc == 0:
+        for line in mounts.strip().splitlines():
+            parts = line.split("|", 1)
+            if len(parts) == 2 and parts[0].strip() == patch \
+                    and parts[1].strip() == target:
+                mounted = True
+                break
+    return {
+        "enabled": bool(live),
+        "saved_enabled": bool(saved),
+        "patch_file": Path(patch).is_file(),
+        "patch_mounted": bool(mounted),
+        "active": bool(live and mounted and Path(patch).is_file()),
+    }
+
+
 def tep4_status():
     status, started, image = "absent", "", ""
     rc, out = run(["docker", "inspect", "-f",
@@ -1551,7 +1579,7 @@ def tep4_status():
         shown["API_KEY"] = "******"
     return {
         "lmcache": _tep4_lmcache(), "extra_args": _tep4_params().get("EXTRA_ARGS", ""),
-        "launcher": TEP4_RUN_SCRIPT,
+        "replay": _tep4_replay(cmdline), "launcher": TEP4_RUN_SCRIPT,
         "container": TEP4_CONTAINER, "container_status": status,
         "started_at": started[:19], "image": image, "service_port": port,
         "health": hcode, "models_http": mcode,

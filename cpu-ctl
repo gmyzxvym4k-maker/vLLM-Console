@@ -8,7 +8,7 @@
 #     逐核 tempC 缺省下前端显示包温；不再硬绑 coretemp
 #   · platform 串运行时生成（厂商/核数/SMT/NUMA），帮助与状态文案不再写死机型
 #   · 频率上下限/调速器全部按 sysfs 实读（本机 EPYC：acpi-cpufreq，2.5~3.5GHz，SMT 32 线程）
-# 全部为运行时软控制（写 /sys），重启回 BIOS/内核默认。
+# 全部为运行时软控制（写 /sys），默认重启回 BIOS/内核默认；用 persist-save 可存成开机快照（[cpu-persist-1128]）。
 # 用法: cpu-ctl <命令>（非 root 自动提权）  cpu-ctl help 查看全部
 # 依赖: bash / python3（status --json 与 bench）/ taskset（bench）
 set -uo pipefail
@@ -560,7 +560,7 @@ case "${1:-}" in
   persist-status) shift; do_persist_status "$@" ;;
   ""|help|-h|--help)
     cat <<'EOF'
-cpu-ctl — 运行时 CPU 控制台 v3（跨平台 Intel/AMD，重启回默认）
+cpu-ctl — 运行时 CPU 控制台 v3（跨平台 Intel/AMD；默认重启回 BIOS，persist-save 可持久化）
 
   cpu-ctl status --json        总览 JSON（管理台用：温度自适应 coretemp/k10temp，睿频通道自适应）
   cpu-ctl freq max 3.5G [spec] 限最高频率  spec: all|0-7,16

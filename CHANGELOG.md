@@ -18,6 +18,23 @@
 
 ---
 
+### 2026-11-28 [usage-scrollfix-1128] 修复每日明细「滚动条拉不动」+ 滚动条可见化（页面 r77）
+- 反馈：「每日明细 滚动条 无法下拉？」
+- **根因**（headless Chrome 实测，不是 CSS 不滚）：滚动区本身可滚（`clientHeight 430 / scrollHeight 2170`，`scrollTop` 可写），但「今天」那一行每 500ms 都在增长 → 表格签名每拍都变 → `renderUsageDaysTable` 每次轮询都 `innerHTML` 重建 → **滚动位置被打回 0**（实测：设 `scrollTop=200`，下一拍读回 0；滚轮滚 120 同样被吃掉）。叠加 macOS 的 overlay 滚动条默认隐藏 + 8px 浅灰 thumb，用户看到的就是「拉不动 / 一拉就弹回顶部」。
+- **修法**：① 签名里掺「当前分钟」——今天 / 本小时的行最多每分钟触发一次重建（数值仍更新，粒度到分钟）；② 重建前后保存/恢复 `scrollTop`（两者叠加，即使恰逢分钟边界重建也不跳回顶部）；③ `overflow-y: scroll` 始终显示、滚动条加宽到 10px、thumb 加深（`rgba(128,128,128,.45)`）+ 浅色 track；④ 每日汇总文案加「表内滚动」。
+- **验证**：本地代理 + headless Chrome：设 `scrollTop=300` 等 4s 仍为 300；滚轮 150 到 450、再等 4s 仍 450；`offsetWidth-clientWidth = 11px`（滚动条可见）；今天行数值正常显示。`usage-hourly-ui` 8/8、`pages.test.js` 场景失败 0、`unit.test.js` 101/101。
+- **部署（已上线 .127，无需重启）**：sha256 `63bdf5c5…`、备份 `index.html.bak-scrollfix-1128`、页面戳 r77。
+- **改动件**：`patches/usage-scrollfix-1128.py`（幂等、`--check`）。
+
+### 2026-11-28 [fastanything-1128] 用 fast-anything 做热点评估与 Rust 移植验证（结论：不启用）
+- 需求：「同时用 fast-anything 优化」。
+- **做法**：新增 `tools/perf-harness.js`，从 `server.js` 切片最热的纯函数 `parseMetrics`，合成 139KB 与 vLLM `/metrics` 同构的文本做真实压力。**扫描结果：`parseMetrics` share 91.0%、worth_porting=true**（其余候选都带 I/O 或随机性 blocker）。
+- **移植与验证**：fast_port 记录 500 条真实调用；Rust 实现逐条对齐 JS 语义（trim 空白集合、parseFloat 前缀规则、`/^(.+?)\{(.+)\}$/` 的贪婪规则、`JSON.stringify` 的键序与转义）；`fast_verify` **708/708 通过**（500 真实 + 208 派生 + 8 边界），0 失败。
+- **性能结论**：micro 基准 JS 1.64 ms/次 vs Rust 1.83 ms/次 = **0.90×（更慢）**；试过 napi Object 直接返回（0.86×）、serde_json 返回（0.90×）。**不启用**——瓶颈在跨语言边界（138KB 入参 + 1296 键对象返回），不在解析本身；该函数不是合适的 Rust 化对象。
+- **踩坑（工具侧，值得记）**：fast-anything 的 `codeOnly` 不认正则字面量，函数体里的 `/^(.+?)\{(.+)\}$/` 与 `/"/g` 会让它的括号匹配器把 `{ }` / `"` 当成代码结构 → 函数体解析失败、hotspots 恒为空。解法：harness 副本里把这两处改写成语义等价形式（`\x7B`/`\x7D`、`replaceAll('"', '')`），并做结构级一致性校验。这与项目路径是否含中文无关。
+- **产物**：`docs/fastanything-1128/`（README 记录完整流程与结论、`parseMetrics/` Rust 实现与 TASK、fast-anything 报告）、`tools/perf-harness.js`。`recordings.jsonl`（160MB）未入库。
+- **后续方向**：缩小跨边界载荷（Rust 里直接做聚合）、或从采样缓存/子进程合并下手；控制台 CPU 的主要消耗本就不在这个解析函数上。
+
 ### 2026-11-28 [usage-ui-1128] 用量统计页界面/显示优化：长表收进滚动区、表头吸顶、汇总前置（页面 r76）
 - 需求：「优化界面和显示」。
 - **实测现状**（1600px 视口，r75）：每日明细把 68 天全量铺开，卡高 **2229px**、整页 **3541px**，刚加的「每小时用量」被推到 y≈3018；计费单价卡与「每日 Tokens 走势」同高 363px 但内容只有 4 行 + 图例，中部大片空白；只有 1 小时数据时 hint 写成「近 1 个有记录的小时 · 11-28 10:00 → 11-28 10:00」（首尾重复）。

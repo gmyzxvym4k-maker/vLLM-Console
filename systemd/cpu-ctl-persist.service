@@ -1,0 +1,20 @@
+[Unit]
+Description=Apply persisted CPU settings at boot (cpu-ctl persist-apply)
+Documentation=file:///usr/local/bin/cpu-ctl
+# 开机时把 /etc/cpu-ctl/persist.json 的快照应用到 sysfs（在线核 / 调速器 / 频率上下限 / 睿频）。
+# 没有快照文件时直接跳过（Condition 判据），不会报错。
+ConditionPathExists=/etc/cpu-ctl/persist.json
+After=multi-user.target
+# 防止与「下线核心」类的旧服务互相拉扯：本服务会在 apply 时把目标核全部上线。
+Conflicts=offline-ecores.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/cpu-ctl persist-apply
+RemainAfterExit=yes
+TimeoutStartSec=120
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

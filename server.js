@@ -11774,6 +11774,11 @@ function cpuCtlAction(body) {
       return { args: ['core', a === 'core_on' ? 'on' : 'off', String(n)], timeout: 30000 };
     }
     case 'all_on': return { args: ['core', 'all-on'], timeout: 90000 };
+    // [cpu-persist-ui-1128] 开机持久化：保存当前配置 / 立即应用 / 关闭（写 /etc/cpu-ctl/persist.json，
+    // cpu-ctl 自提权；apply 会逐核写 sysfs，给足超时）
+    case 'persist_save':  return { args: ['persist-save'],  timeout: 60000 };
+    case 'persist_apply': return { args: ['persist-apply'], timeout: 120000 };
+    case 'persist_clear': return { args: ['persist-clear'], timeout: 60000 };
     case 'bench': {
       const s = parseInt(body.secs, 10);
       if (!isFinite(s) || s < 1 || s > 30) return null;

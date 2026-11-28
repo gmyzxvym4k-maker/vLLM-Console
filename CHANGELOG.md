@@ -18,6 +18,20 @@
 
 ---
 
+### 2026-11-28 [cpu-persist-1128] CPU 控制页新增「开机持久化」；127 默认开机全线程（22C/44T）
+- 需求：「127 默认开机就全线程 cpu 运行，帮我设置」+「在 cpu 控制标签页增加一个配置项，开机重启配置不变」。
+- **现状核查**（127）：Intel Xeon E5-2696 v4，22 物理核 × 2 线程 = **44 逻辑核**，当前 `online=0-43` 全在线；历史遗留的 `offline-ecores.service` 已是 **disabled**，无 `rc.local`/crontab 等其他下线机制——「开机全线程」本身已成立，本次把它变成**有快照保障的默认**。
+- **cpu-ctl 扩展**（新增 `[cpu-persist-1128]` 段）：`persist-save` / `persist-apply` / `persist-clear` / `persist-status`；
+  - 快照 `/etc/cpu-ctl/persist.json`：在线核集合、调速器、逐核频率上下限、睿频开关（两通道 no_turbo / boost 自动识别）；
+  - `persist-apply` 顺序：先把目标核全部上线、再下线多余核，然后 governor → 频率（先抬上限再设下限，避免「下限 > 当前上限」被内核拒绝）→ 睿频；
+  - `status --json` 增加 `persist` 块（enabled / savedAt / service / onlineCount / governor / minKhz / maxKhz / turbo），控制台零额外接口即可渲染。
+- **systemd**：`systemd/cpu-ctl-persist.service`（oneshot、`ConditionPathExists=/etc/cpu-ctl/persist.json`、`After=multi-user.target`、`Conflicts=offline-ecores.service`、`TimeoutStartSec=120`）；安装脚本 `ops/install-cpu-ctl-persist-127.sh`（幂等：装 cpu-ctl → 装单元 → disable offline-ecores → daemon-reload/enable → persist-save → persist-apply 自检）。
+- **前端**（cpu.html）：调速器卡之后新增「开机持久化（重启后保持当前 CPU 配置）」卡——状态 / 保存内容 / 保存时间 + 「保存当前配置并启用」「立即应用」「关闭持久化」三个按钮；顶部说明改为「运行时软控制 sysfs；开机持久化可把当前配置保存为重启后自动恢复」。**server.js**：`/v1/internal/cpuctl/cmd` 白名单增加 `persist_save`（60s）/ `persist_apply`（120s）/ `persist_clear`（60s），转发 cpu-ctl 对应子命令（无任意命令注入）。
+- **已保存快照**：44 核在线 · ondemand · 1.20~3.70 GHz · 睿频 on（2026-11-28 11:31:48）；`cpu-ctl-persist.service` 已 enabled 并 `start` 验证（active (exited)，journal 输出「已应用开机配置：44 个核在线 · governor=ondemand · 睿频=on」）。
+- **验证**：`bash -n cpu-ctl`、server.js `node --check`、cpu.html 内联脚本 2 个语法 0 错；线上 `GET /v1/internal/cpuctl` 返回 `persist{enabled:true,service:"enabled",onlineCount:44,...}`；`POST .../cmd {"action":"persist_apply"}` 返回「已应用开机配置：44 个核在线 · governor=ondemand · 睿频=on」；页面实测卡片显示「已启用 · systemd 开机自启 / 44 核在线 · ondemand · 1.20 ~ 3.70 GHz · 睿频 on」。
+- **部署（已上线 .127）**：cpu-ctl → `/usr/local/bin/cpu-ctl`（root:root 0755）；server.js `7b5b28cc…`、cpu.html `fb37120e…`，备份 `*.bak-cpupersist-1128`；重启 dsh-console（MainPID 780048），引擎容器 `dsv41-tep4` 不受影响。撤销：`systemctl disable --now cpu-ctl-persist.service` + 删单元与 `/etc/cpu-ctl/persist.json` + daemon-reload。
+- **改动件**：`patches/cpu-persist-1128.py`（cpu-ctl）、`patches/cpu-persist-ui-1128.py`（server.js + cpu.html）、`systemd/cpu-ctl-persist.service`、`ops/install-cpu-ctl-persist-127.sh`。
+
 ### 2026-11-28 [usage-daypick-1128] 每日明细可选日期，下方「每小时用量」跟随所选日期（页面 r78）
 - 需求：「每日明细选中每日，下面每小时用量就显示选中的日期的」。
 - **前端交互**：每日明细整行可点（`cursor:pointer`、选中行淡紫背景 + 左侧 3px 色条、`title="点击查看 YYYY-MM-DD 的每小时用量"`），默认选中今天；`selectUsageDay(day)` 切换后强制重绘。每日/每小时两处重绘签名都掺入选中日期，选中变化立即反映，不依赖下一次数据轮询。

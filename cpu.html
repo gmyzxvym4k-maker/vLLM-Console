@@ -45,7 +45,7 @@ input:focus,select:focus{border-color:var(--ac);box-shadow:0 0 0 3px rgba(99,102
   <span id="cpuChip">加载中…</span>
   <span style="flex:1"></span>
   <span id="cpuFresh" style="font-size:11.5px;color:var(--tx3)"></span>
-  <span style="font-size:11.5px;color:var(--tx3)">运行时软控制 sysfs，重启回 BIOS 默认（平台信息实时读取）</span>
+  <span style="font-size:11.5px;color:var(--tx3)">运行时软控制 sysfs；「开机持久化」可把当前配置保存为重启后自动恢复（平台信息实时读取）</span>
 </header>
 <div class="sub">逐核上/下线 · 睿频开关 · 任意上/下限锁频 · 调速器 · 逐核温度 · 性能测试</div>
 
@@ -117,6 +117,24 @@ input:focus,select:focus{border-color:var(--ac);box-shadow:0 0 0 3px rgba(99,102
       <input id="cpuGovSpecNum" placeholder="编号，如 0-7,20" style="margin-top:8px;display:none" oninput="document.getElementById('cpuGovSpec').value=''">
       <div class="btns"><button class="btn primary" onclick="cpuGovApply()">应用</button></div>
       <div class="hint">vLLM 推理场景常用 performance（消除调度器犹豫的升频延迟）；可选调速器列表按 sysfs 实时读取（intel_pstate / acpi-cpufreq / amd-pstate 通用）。</div>
+    </div>
+
+    <!-- [cpu-persist-ui-1128] 开机持久化：把当前 CPU 配置保存成开机快照，重启后由 cpu-ctl-persist.service 恢复 -->
+    <div class="card">
+      <h3>开机持久化（重启后保持当前 CPU 配置）</h3>
+      <div class="kv"><span class="k">状态</span><span class="v" id="cpuPersistState">–</span></div>
+      <div class="kv"><span class="k">保存内容</span><span class="v" id="cpuPersistDetail">–</span></div>
+      <div class="kv"><span class="k">保存时间</span><span class="v" id="cpuPersistSavedAt">–</span></div>
+      <div class="btns">
+        <button class="btn primary" onclick="cpuPersistSave()">保存当前配置并启用</button>
+        <button class="btn" onclick="cpuPersistApply()">立即应用</button>
+        <button class="btn warn" onclick="cpuPersistClear()">关闭持久化</button>
+      </div>
+      <div class="hint">
+        启用后由 <code>cpu-ctl-persist.service</code>（systemd，开机 oneshot）按快照恢复：
+        <b>在线核集合 / 调速器 / 频率上下限 / 睿频开关</b>。快照 = 点「保存」时的当前运行时状态；
+        保存后再改这些项，重启会回到快照（想改就再点一次保存）。
+      </div>
     </div>
   </div>
 </div>
@@ -193,6 +211,20 @@ function renderCpuCtl(d) {
       nt === '0' ? 'var(--ok)' : 'var(--warn)');
   const tb = document.getElementById('cpuTurboBtn');
   if (tb) { tb.textContent = nt === '0' ? '关闭睿频' : '开启睿频'; tb.disabled = (nt !== '0' && nt !== '1'); }
+
+  // [cpu-persist-ui-1128] 开机持久化状态（cpu-ctl status --json 的 persist 块）
+  const ps = d.persist || {};
+  const psOn = !!ps.enabled;
+  const psSvc = ps.service || 'unknown';
+  set('cpuPersistState',
+    psOn ? ('已启用 · ' + (psSvc === 'enabled' ? 'systemd 开机自启' : '服务状态 ' + psSvc))
+         : ('未启用 · 服务 ' + psSvc),
+    psOn ? 'var(--ok)' : 'var(--tx2)');
+  set('cpuPersistDetail', psOn
+    ? ((ps.onlineCount || 0) + ' 核在线 · ' + (ps.governor || '?') + ' · '
+       + (ps.minKhz ? cpuGHz(ps.minKhz) : '?') + ' ~ ' + (ps.maxKhz ? cpuGHz(ps.maxKhz) : '?') + ' GHz · 睿频 ' + (ps.turbo || '?'))
+    : '–');
+  set('cpuPersistSavedAt', psOn ? (ps.savedAt || '–') : '–');
 
   // 调速器下拉：仅当可选值变化时重建（避免打掉用户正选着的项）
   const first = d.cores.find(c => c.online && c.govAvail && c.govAvail.length);
@@ -325,6 +357,20 @@ function cpuTurboToggle() {
   const turningOn = st.indexOf('关闭') >= 0;
   if (!confirm((turningOn ? '开启' : '关闭') + '睿频？（运行时直切平台级开关 intel_pstate/no_turbo 或 cpufreq/boost，立即生效）')) return;
   cpuCmd(turningOn ? 'turbo_on' : 'turbo_off', {}, (turningOn ? '开启' : '关闭') + '睿频');
+}
+
+// [cpu-persist-ui-1128] 开机持久化：保存当前配置 / 立即应用 / 关闭
+function cpuPersistSave() {
+  if (!confirm('把当前 CPU 配置保存为开机默认？\n（在线核集合 / 调速器 / 频率上下限 / 睿频；保存后每次开机自动应用）')) return;
+  cpuCmd('persist_save', {}, '保存开机配置');
+}
+function cpuPersistApply() {
+  if (!confirm('立即应用已保存的开机配置？\n（会按快照覆盖当前 CPU 设置）')) return;
+  cpuCmd('persist_apply', {}, '立即应用开机配置');
+}
+function cpuPersistClear() {
+  if (!confirm('关闭开机持久化并删除已保存的配置？\n（当前运行时设置不变，只是重启后不再自动恢复）')) return;
+  cpuCmd('persist_clear', {}, '关闭开机持久化');
 }
 
 function cpuBench() {

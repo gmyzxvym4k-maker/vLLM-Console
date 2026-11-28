@@ -11816,6 +11816,102 @@ async function cpuCtlHandle(req, res, urlObj) {
   return reply(404, { ok: false, msg: 'cpuctl: 未知路由' });
 }
 
+// ==== [gpu-bench-1128] 卡算力实测（「卡算力」页的「算力测试」按钮）====
+// 把 ops/gpu-bench.py 通过 stdin 喂给 vLLM 容器里的 python3 执行（docker exec -i），
+// 容器内 torch 实跑 FP32/TF32/FP16/BF16/INT8 matmul 与显存带宽，约 5~10 秒。
+// 不落容器磁盘、不改引擎；测试期间 GPU 被占用几秒（推理会短暂变慢），由用户主动触发。
+// 并发保护：同一时间只允许一次；结果落 gpu-bench-results.json（最近 10 次，重启不丢）。
+const GPU_BENCH_SCRIPT = path.join(__dirname, 'ops', 'gpu-bench.py');
+const GPU_BENCH_RESULTS = path.join(__dirname, 'gpu-bench-results.json');
+const GPU_BENCH_CONTAINER = 'dsv41-tep4';
+const GPU_BENCH_TIMEOUT_MS = 180000;
+let __gpuBench = { running: false, startedAt: null, finishedAt: null, error: null, last: null };
+
+function gpuBenchHistory() {
+  try {
+    const a = JSON.parse(fs.readFileSync(GPU_BENCH_RESULTS, 'utf8'));
+    return Array.isArray(a) ? a : [];
+  } catch (_) { return []; }
+}
+function gpuBenchSaveResult(rec) {
+  try {
+    const arr = gpuBenchHistory();
+    arr.unshift(rec);
+    while (arr.length > 10) arr.pop();
+    fs.writeFileSync(GPU_BENCH_RESULTS, JSON.stringify(arr, null, 2));
+  } catch (_) {}
+}
+function gpuBenchStatus() {
+  const hist = gpuBenchHistory();
+  return {
+    ok: true,
+    running: __gpuBench.running,
+    startedAt: __gpuBench.startedAt,
+    finishedAt: __gpuBench.finishedAt,
+    error: __gpuBench.error,
+    last: __gpuBench.last || hist[0] || null,
+    history: hist.slice(0, 10),
+    container: GPU_BENCH_CONTAINER,
+  };
+}
+function gpuBenchStart() {
+  if (__gpuBench.running) return { ok: false, msg: '已有测试在跑，请等它结束' };
+  let script;
+  try { script = fs.readFileSync(GPU_BENCH_SCRIPT, 'utf8'); }
+  catch (e) { return { ok: false, msg: '测试脚本缺失：' + GPU_BENCH_SCRIPT }; }
+  __gpuBench = { running: true, startedAt: Date.now(), finishedAt: null, error: null, last: __gpuBench.last };
+  let child;
+  try {
+    child = spawn('docker', ['exec', '-i', GPU_BENCH_CONTAINER, 'python3', '-'], { stdio: ['pipe', 'pipe', 'pipe'] });
+  } catch (e) {
+    __gpuBench.running = false;
+    __gpuBench.error = '启动 docker exec 失败：' + e.message;
+    return { ok: false, msg: __gpuBench.error };
+  }
+  let out = '', err = '';
+  const timer = setTimeout(() => {
+    try { child.kill('SIGKILL'); } catch (_) {}
+    __gpuBench.running = false;
+    __gpuBench.finishedAt = Date.now();
+    __gpuBench.error = '测试超时（' + (GPU_BENCH_TIMEOUT_MS / 1000) + 's）';
+  }, GPU_BENCH_TIMEOUT_MS);
+  child.stdout.on('data', (d) => { out += d; if (out.length > 4e6) out = out.slice(-2e6); });
+  child.stderr.on('data', (d) => { err += d; if (err.length > 1e5) err = err.slice(-5e4); });
+  child.on('error', (e) => {
+    clearTimeout(timer);
+    __gpuBench.running = false;
+    __gpuBench.finishedAt = Date.now();
+    __gpuBench.error = '无法执行 docker：' + e.message;
+  });
+  child.on('close', (code) => {
+    clearTimeout(timer);
+    __gpuBench.running = false;
+    __gpuBench.finishedAt = Date.now();
+    try {
+      const line = out.split('\n').map((s) => s.trim()).filter((s) => s.startsWith('{')).pop();
+      if (!line) throw new Error('没有 JSON 输出');
+      const j = JSON.parse(line);
+      if (j.error) { __gpuBench.error = j.error; return; }
+      j.runAt = Date.now();
+      j.container = GPU_BENCH_CONTAINER;
+      gpuBenchSaveResult(j);
+      __gpuBench.last = j;
+      __gpuBench.error = null;
+    } catch (e) {
+      __gpuBench.error = '解析测试结果失败：' + e.message + (err ? ' / ' + err.trim().split('\n').slice(-2).join(' | ') : '');
+    }
+  });
+  try {
+    child.stdin.write(script);
+    child.stdin.end();
+  } catch (e) {
+    __gpuBench.running = false;
+    __gpuBench.error = '写入脚本失败：' + e.message;
+    return { ok: false, msg: __gpuBench.error };
+  }
+  return { ok: true, msg: '已开始测试（约 5~10 秒；期间推理会短暂变慢）' };
+}
+
 // ==== [strata-remote-monitor] BEGIN module ====
 // 用途：克隆 Strata Web UI（http://192.168.1.38:8080/#monitor）的 Monitor 页到控制台「Strata 监控」标签。
 // 数据源 = 远端 Strata 自带的 /metrics + /health + /mcp（Strata 服务端不发 CORS 头，浏览器跨源直连会被拦，
@@ -14155,6 +14251,16 @@ const server = http.createServer(async (req, res) => {
     return cpuCtlHandle(req, res, urlObj).catch((e) => {
       try { res.writeHead(500, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ ok: false, error: String((e && e.message) || e) })); } catch (_) {}
     });
+  }
+
+  // === 卡算力实测 API（[gpu-bench-1128]）===
+  if (pathname === '/v1/internal/gpu-bench' && req.method === 'GET') {
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+    return res.end(JSON.stringify(gpuBenchStatus()));
+  }
+  if (pathname === '/v1/internal/gpu-bench/run' && req.method === 'POST') {
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+    return res.end(JSON.stringify(gpuBenchStart()));
   }
 
   // === Strata 远端监控 API（克隆 .38:8080 Web UI Monitor 页，见 [strata-remote-monitor] 模块）===

@@ -18,6 +18,17 @@
 
 ---
 
+### 2026-11-28 [gpu-bench-1128] 卡算力页：各类型算力表 + 算力测试（实测）
+- 需求：「卡算力 中需要显示卡的各个类型的算力，同时增加一个算力测试功能」。
+- **各类型算力表**（compute.html，每卡一张）：FP32 CUDA / FP64 / TF32 Tensor / FP16 Tensor / BF16 Tensor / INT8 Tensor / INT4 Tensor，**双口径并列**——「芯片表档」（按 sm_clock_max 折算）与「观测加速档」（本会话实测到的最高 SM 频率），倍率按架构读取（GA100：TF32=8×、FP16/BF16=16×、INT8=32×、INT4=64×、FP64=0.5× FP32），并在页脚注明「折算值非实测、实测以算力测试为准」。
+- **算力测试（实测）**：页面顶部新增卡片 + 「开始测试」按钮。后端把 `ops/gpu-bench.py` 通过 stdin 喂给 vLLM 容器里的 `python3`（`docker exec -i dsv41-tep4 python3 -`）执行——不落容器磁盘、不改引擎；容器内 torch 实跑 **FP32 / TF32 / FP16 / BF16 / INT8 matmul（4096²，warmup 2 + 5 次取中位）与显存带宽（copy）**，4 卡依次约 5~10 秒。结果表每卡 × 各精度实测值 + 与「芯片表档」的达成率 %，落盘 `gpu-bench-results.json`（最近 10 次，重启不丢）。
+- **接口**：新增 `GET /v1/internal/gpu-bench`（状态/上次结果/历史）与 `POST /v1/internal/gpu-bench/run`（异步、并发保护、180s 超时、失败如实透传）；POST 走既有 `/v1/internal/` 口令拦截。
+- **显存自适应**（本机 vLLM 已占满 80/82GB）：按每卡剩余显存自动选矩阵（≥420MB→4096，≥200MB→2048，否则 1024）与带宽 buffer（≥900MB→256MB、≥420MB→128MB、否则 64MB）；矩阵大小写进结果表，避免拿不可比的数字对比。
+- **实测基线（2026-11-28，4×CMP 170HX，矩阵 4096）**：FP32 **15.1~17.1 TF**（芯片表档 23.4~26.9 TF 的 57~70%）、TF32 **104.5~106.4 TF**（~49~54%）、FP16 **204~224 TF**（~52~58%）、BF16 **199~206 TF**（~53%）、INT8 **52.9~60.3 TOPS**（torch._int_mm 路径，达成率 5~9%，页脚已注明是该路径未走满 IMMA 而非芯片上限）、显存带宽 **1588~1703 GB/s**。
+- **验证**：`node --check server.js`、compute.html 内联脚本语法 0 错；线上 `POST /run` → 12s 后 `GET` 拿到 4 卡完整结果（矩阵统一 4096）；页面实测「算力测试」表 4 行 8 列、每卡「各类算力」表 7 行双口径全部渲染。
+- **部署（已上线 .127）**：`server.js` `944a5d2d…`、`static/compute.html` `b410f1bd…`、`ops/gpu-bench.py`；备份 `server.js.bak-gpubench-1128`、`static/compute.html.bak-gpubench-1128`；重启 dsh-console（MainPID 1035547），引擎容器 `dsv41-tep4` 不受影响。
+- **改动件**：`patches/gpu-bench-1128.py`、`ops/gpu-bench.py`。
+
 ### 2026-11-28 [cpu-persist-1128] CPU 控制页新增「开机持久化」；127 默认开机全线程（22C/44T）
 - 需求：「127 默认开机就全线程 cpu 运行，帮我设置」+「在 cpu 控制标签页增加一个配置项，开机重启配置不变」。
 - **现状核查**（127）：Intel Xeon E5-2696 v4，22 物理核 × 2 线程 = **44 逻辑核**，当前 `online=0-43` 全在线；历史遗留的 `offline-ecores.service` 已是 **disabled**，无 `rc.local`/crontab 等其他下线机制——「开机全线程」本身已成立，本次把它变成**有快照保障的默认**。

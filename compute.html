@@ -66,10 +66,20 @@ h1{font-size:16px;margin:0 0 2px}
 .benchtable td{padding:7px 6px;border-bottom:1px solid var(--panel2);text-align:right;font-variant-numeric:tabular-nums}
 .benchtable .dim{color:var(--tx3);font-size:11px}
 /* 每卡「各类算力」表：左右两列，右列两个值（芯片档 / 观测档） */
-.powertable{margin-top:6px;border-top:1px solid var(--panel2);padding-top:6px}
-.pt-row{display:flex;justify-content:space-between;font-size:12px;color:var(--tx3);padding:2px 0}
-.pt-row b{display:inline;color:var(--tx);font-variant-numeric:tabular-nums}
-.pt-row b small{color:var(--tx3);font-weight:400}
+/* [gpu-bench-ui-1128] 各类算力：三列网格表（类型 / 芯片表档 / 观测加速档），CUDA / Tensor 分组 */
+.pt{margin-top:6px;border-top:1px solid var(--panel2);padding-top:6px}
+.pt-h,.pt-r{display:grid;grid-template-columns:minmax(90px,1fr) 104px 104px;gap:6px;align-items:baseline}
+.pt-h{color:var(--tx3);font-size:11px;padding-bottom:4px;border-bottom:1px solid var(--panel2)}
+.pt-h span:not(:first-child),.pt-r b{text-align:right}
+.pt-g{color:var(--tx3);font-size:10px;letter-spacing:1.2px;margin:8px 0 2px;text-transform:uppercase}
+.pt-r{padding:1.5px 0}
+.pt-r span{color:var(--tx2);font-size:12px}
+.pt-r b{color:var(--tx);font-weight:700;font-variant-numeric:tabular-nums;font-size:12.5px}
+.pt-r b.dim{color:var(--tx3);font-weight:400}
+/* 算力测试表：隔行底色 + 合计行加粗 */
+.benchtable tbody tr:nth-child(even){background:rgba(128,128,128,.045)}
+.benchtable tfoot td{padding:8px 6px;border-top:2px solid var(--bd);font-weight:700}
+.benchtable thead th small{font-weight:400;color:var(--tx3)}
 </style>
 </head>
 <body>
@@ -104,7 +114,7 @@ h1{font-size:16px;margin:0 0 2px}
 (function () {
   'use strict';
   var POLL_GPU_MS = 1000, POLL_CTL_MS = 3000, HIST_MAX = 300; // 曲线窗口 5 分钟
-  var lastGpu = null, lastCtl = null, gpuErr = null, ctlErr = null;
+  var lastGpu = null, lastCtl = null, lastBench = null, gpuErr = null, ctlErr = null;
   var hist = {};        // idx -> {t:[], tf:[]}
   var obsMax = {};      // idx -> 会话内观测到的最高 SM 频率
   var builtSig = '';    // 卡片 DOM 签名（卡集变化才重建，防每秒重建闪断）
@@ -193,16 +203,32 @@ h1{font-size:16px;margin:0 0 2px}
       if (g.power_limit != null) sumLimit += g.power_limit;
       if (c.loadPct != null) { loadW += c.loadPct; loadN++; }
     });
+    var benchSum = benchTotals();
     var k = [
       { v: any ? fmt(sumChip, 1) + ' TF' : '--', k: '整机理论峰值 FP32（Σ·芯片表档）' },
       { v: fmt(sumLive, 2) + ' TF', k: '整机实时估算算力（Σ）' },
       { v: loadN ? fmt(loadW / loadN, 1) + ' %' : '--', k: '平均算力利用率' },
       { v: (sumDraw || gpus.length) ? fmt(sumDraw, 0) + ' / ' + fmt(sumLimit, 0) + ' W' : '--', k: '总功耗 / 上限合计' },
-      { v: String(gpus.length), k: 'GPU 数量' }
+      { v: String(gpus.length), k: 'GPU 数量' },
+      { v: benchSum ? fmt(benchSum.fp32, 1) + ' TF' : '--', k: '上次实测合计 FP32（' + (benchSum ? benchSum.n : 0) + ' 卡）' }
     ];
     document.getElementById('kpis').innerHTML = k.map(function (x) {
       return '<div class="kpi"><div class="v">' + esc(x.v) + '</div><div class="k">' + esc(x.k) + '</div></div>';
     }).join('');
+  }
+  // [gpu-bench-ui-1128] 上次实测各精度合计（给 KPI 用；没有测试结果时返回 null）
+  function benchTotals() {
+    var l = (lastBench && lastBench.last) || null;
+    if (!l || !(l.cards || []).length) return null;
+    var s = { fp32: 0, fp16: 0, int8: 0, bw: 0, n: 0 };
+    l.cards.forEach(function (c) {
+      var r = c.results || {};
+      if (r.fp32 && r.fp32.tflops != null) { s.fp32 += r.fp32.tflops; s.n++; }
+      if (r.fp16 && r.fp16.tflops != null) s.fp16 += r.fp16.tflops;
+      if (r.int8 && r.int8.tops != null) s.int8 += r.int8.tops;
+      if (r.mem_bw && r.mem_bw.gbps != null) s.bw += r.mem_bw.gbps;
+    });
+    return s.n ? s : null;
   }
   function mCell(label, val, sub) {
     return '<div class="m">' + esc(label) + '<b>' + val + (sub ? ' <small>' + sub + '</small>' : '') + '</b></div>';
@@ -228,15 +254,18 @@ h1{font-size:16px;margin:0 0 2px}
         + '<div class="chartbox"><canvas data-k="chart"></canvas></div>'
         + '<div class="grid">'
         + '<div class="m">理论峰值 FP32<b data-k="fp32Chip">--</b><span class="dim" data-k="fp32Obs">--</span></div>'
-        + '<div class="m" style="grid-column:1/-1">各类算力（芯片表档 / 观测加速档）'
-        + '<div class="powertable">'
-        + '<div class="pt-row"><span>FP32 CUDA</span><b data-k="a-fp32">--</b></div>'
-        + '<div class="pt-row"><span>FP64</span><b data-k="a-fp64">--</b></div>'
-        + '<div class="pt-row"><span>TF32 Tensor</span><b data-k="a-tf32">--</b></div>'
-        + '<div class="pt-row"><span>FP16 Tensor</span><b data-k="a-fp16">--</b></div>'
-        + '<div class="pt-row"><span>BF16 Tensor</span><b data-k="a-bf16">--</b></div>'
-        + '<div class="pt-row"><span>INT8 Tensor</span><b data-k="a-int8">--</b></div>'
-        + '<div class="pt-row"><span>INT4 Tensor</span><b data-k="a-int4">--</b></div>'
+        + '<div class="m" style="grid-column:1/-1">各类算力 <span class="dim">（架构折算，实测见「算力测试」）</span>'
+        + '<div class="pt">'
+        + '<div class="pt-h"><span>类型</span><span>芯片表档</span><span>观测加速档</span></div>'
+        + '<div class="pt-g">CUDA Core</div>'
+        + '<div class="pt-r"><span>FP32</span><b data-k="a-fp32">--</b><b class="dim" data-k="a-fp32o">--</b></div>'
+        + '<div class="pt-r"><span>FP64</span><b data-k="a-fp64">--</b><b class="dim" data-k="a-fp64o">--</b></div>'
+        + '<div class="pt-g">Tensor Core</div>'
+        + '<div class="pt-r"><span>TF32</span><b data-k="a-tf32">--</b><b class="dim" data-k="a-tf32o">--</b></div>'
+        + '<div class="pt-r"><span>FP16</span><b data-k="a-fp16">--</b><b class="dim" data-k="a-fp16o">--</b></div>'
+        + '<div class="pt-r"><span>BF16</span><b data-k="a-bf16">--</b><b class="dim" data-k="a-bf16o">--</b></div>'
+        + '<div class="pt-r"><span>INT8</span><b data-k="a-int8">--</b><b class="dim" data-k="a-int8o">--</b></div>'
+        + '<div class="pt-r"><span>INT4</span><b data-k="a-int4">--</b><b class="dim" data-k="a-int4o">--</b></div>'
         + '</div></div>'
         + '<div class="m">SM 频率<b data-k="clk">--</b><span class="dim" data-k="clkPct">--</span></div>'
         + '<div class="m">显存频率<b data-k="memclk">--</b><span class="dim" data-k="eff">--</span></div>'
@@ -288,18 +317,16 @@ h1{font-size:16px;margin:0 0 2px}
       var bar = q('loadbar'); if (bar) bar.style.width = (c.loadPct == null ? 0 : Math.max(0, Math.min(100, c.loadPct))) + '%';
       set('fp32Chip', fmt(c.fp32Chip, 2) + ' TF <small>' + esc(g.sm_clock_max != null ? '@' + g.sm_clock_max + 'MHz 芯片表' : '') + '</small>');
       set('fp32Obs', c.fp32Obs != null ? '观测加速档 ' + fmt(c.fp32Obs, 2) + ' TF @' + (obsMax[g.index] || '--') + 'MHz（会话实测顶）' : '观测加速档 --（本会话未采到频率）');
-      // [gpu-bench-1128] 各类算力：芯片表档 / 观测加速档（观测档 = 本会话实测到的最高 SM 频率）
-      var pr = function (chip, obs, unit) {
-        return (chip == null ? '--' : fmt(chip, 1) + ' ' + unit)
-          + ' <small>/ ' + (obs == null ? '--' : fmt(obs, 1) + ' ' + unit) + '</small>';
-      };
-      set('a-fp32', pr(c.fp32Chip, c.fp32Obs, 'TF'));
-      set('a-fp64', pr(c.fp64, c.fp64Obs, 'TF'));
-      set('a-tf32', pr(c.tf32, c.tf32Obs, 'TF'));
-      set('a-fp16', pr(c.fp16, c.fp16Obs, 'TF'));
-      set('a-bf16', pr(c.bf16, c.bf16Obs, 'TF'));
-      set('a-int8', pr(c.int8, c.int8Obs, 'TOPS'));
-      set('a-int4', pr(c.int4, c.int4Obs, 'TOPS'));
+      // [gpu-bench-ui-1128] 各类算力：三列网格（类型 / 芯片表档 / 观测加速档），单位随值
+      var tf = function (v) { return v == null ? '--' : fmt(v, 1) + ' TF'; };
+      var tops = function (v) { return v == null ? '--' : fmt(v, 1) + ' TOPS'; };
+      set('a-fp32', tf(c.fp32Chip)); set('a-fp32o', tf(c.fp32Obs));
+      set('a-fp64', tf(c.fp64)); set('a-fp64o', tf(c.fp64Obs));
+      set('a-tf32', tf(c.tf32)); set('a-tf32o', tf(c.tf32Obs));
+      set('a-fp16', tf(c.fp16)); set('a-fp16o', tf(c.fp16Obs));
+      set('a-bf16', tf(c.bf16)); set('a-bf16o', tf(c.bf16Obs));
+      set('a-int8', tops(c.int8)); set('a-int8o', tops(c.int8Obs));
+      set('a-int4', tops(c.int4)); set('a-int4o', tops(c.int4Obs));
       set('clk', (g.sm_clock != null ? g.sm_clock : '--') + ' <small>/ ' + (g.sm_clock_max != null ? g.sm_clock_max : '--') + ' MHz</small>');
       set('clkPct', '频率达成率 ' + fmt(c.clkPct, 1) + '%');
       set('memclk', (ctl && ctl.mem_clock != null) ? ctl.mem_clock + ' <small>/ ' + (ctl.mem_clock_max != null ? ctl.mem_clock_max : '--') + ' MHz</small>' : '--');
@@ -381,6 +408,7 @@ h1{font-size:16px;margin:0 0 2px}
   var benchTimer = null;
   function tickBench() {
     fetchJson('/v1/internal/gpu-bench?_=' + Date.now(), 8000).then(function (d) {
+      if (d) { lastBench = d; safeRun(function () { if (lastGpu) renderKpis(); }, 'kpis-bench'); }
       safeRun(function () { renderBench(d); }, 'renderBench');
     }, function () {}).catch(function () {}).finally(function () {
       clearTimeout(benchTimer);
@@ -415,7 +443,7 @@ h1{font-size:16px;margin:0 0 2px}
         var x = r[k];
         if (!x || x.error) return '--';
         var v = (x.tflops != null) ? x.tflops : x.tops;
-        return fmt(v, 1) + ' ' + unit + pct(v, th[key]);
+        return fmt(v, 1) + pct(v, th[key]);
       };
       return '<tr><td>GPU ' + c.index + '</td><td class="dim">' + (c.matrix || last.matrix || '--') + '</td>'
         + '<td>' + cell('fp32', 'TF', 'fp32Chip') + '</td>'
@@ -425,7 +453,24 @@ h1{font-size:16px;margin:0 0 2px}
         + '<td>' + cell('int8', 'TOPS', 'int8') + '</td>'
         + '<td>' + (r.mem_bw && r.mem_bw.gbps ? fmt(r.mem_bw.gbps, 0) + ' GB/s' : '--') + '</td></tr>';
     }).join('');
-    box.innerHTML = '<table class="benchtable"><thead><tr><th>GPU</th><th>矩阵</th><th>FP32</th><th>TF32</th><th>FP16</th><th>BF16</th><th>INT8</th><th>显存带宽</th></tr></thead><tbody>' + rows + '</tbody></table>';
+    // [gpu-bench-ui-1128] 表头带单位、数值纯数字、加整机合计行（4 卡求和）
+    var sum = { fp32: 0, tf32: 0, fp16: 0, bf16: 0, int8: 0, bw: 0, n: 0 };
+    cards.forEach(function (c) {
+      var r = c.results || {};
+      ['fp32', 'tf32', 'fp16', 'bf16'].forEach(function (k) {
+        if (r[k] && r[k].tflops != null) { sum[k] += r[k].tflops; sum.n++; }
+      });
+      if (r.int8 && r.int8.tops != null) sum.int8 += r.int8.tops;
+      if (r.mem_bw && r.mem_bw.gbps != null) sum.bw += r.mem_bw.gbps;
+    });
+    var sumRow = '<tr><td>整机合计</td><td class="dim">' + cards.length + ' 卡</td>'
+      + '<td>' + fmt(sum.fp32, 1) + '</td><td>' + fmt(sum.tf32, 1) + '</td>'
+      + '<td>' + fmt(sum.fp16, 1) + '</td><td>' + fmt(sum.bf16, 1) + '</td>'
+      + '<td>' + fmt(sum.int8, 1) + '</td><td>' + fmt(sum.bw, 0) + '</td></tr>';
+    box.innerHTML = '<table class="benchtable"><thead><tr><th>GPU</th><th>矩阵</th>'
+      + '<th>FP32 <small>TF</small></th><th>TF32 <small>TF</small></th><th>FP16 <small>TF</small></th>'
+      + '<th>BF16 <small>TF</small></th><th>INT8 <small>TOPS</small></th><th>显存带宽 <small>GB/s</small></th>'
+      + '</tr></thead><tbody>' + rows + '</tbody><tfoot>' + sumRow + '</tfoot></table>';
   }
   window.runBench = function () {
     var btn = document.getElementById('benchBtn');

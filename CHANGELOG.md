@@ -18,6 +18,16 @@
 
 ---
 
+### 2026-11-28 [usage-hourly-1128] 用量统计新增「每小时用量」：每小时 Tokens 走势 + 小时明细（页面 r75）
+- 需求：「用量统计 标签每日用量下增加一个每小时用量」。
+- **后端（server.js）**：`billing-state.json` 新增 `hours` 桶，键 = `YYYY-MM-DD HH:00`（服务器本地时间），与每日同口径（cached / uncached / output tokens + 按入账时点单价算出的费用），同一笔增量在写 day 桶时顺带写 hour 桶；只保留最近 **48** 个小时（`BILLING_MAX_HOURS`）。`/v1/internal/stats` 的 `billing` 增加 `hours` 字段（vLLM / SGLang 两条分支都加），`/v1/internal/billing/days/delete` 也一并回传；`loadBillingState` 对旧状态文件自动补 `hours = {}`（旧 days/history 原样保留，无需迁移脚本）。
+- **前端（index.html）**：「每日明细」卡之后新增「每小时用量」卡——堆叠柱图（缓存命中 / 未命中 / 输出 + 右轴费用线）+ 小时明细表（最近 48 个有记录的小时，倒序，含合计行、当前小时标「本小时」）。取数**零新增接口**（随 stats 的 billing 下发，500ms 轮询不增加请求数），独立指纹 `usageHoursSig` 防抖（只有数据变化才重绘）。
+- **两个口径决定**：① 图表只画「有记录的小时」（最多 24 个），**不补空桶**——本功能上线前的历史不回填，补 0 会画出一条「有 24 小时但大部分是 0」的假平线；② 小时按**服务器**本地时间归桶（与每日同一口径），浏览器时区不同时以服务端为准。初次进入（无 hours）显示占位文案，`usageHoursSig` 初值必须为 `null` 否则空数据永远不渲染（已踩：`''` 初值与空数据签名相等）。
+- **验证**：新增 `tests/usage-hourly.test.cjs`（13 项，切片真实 server.js 进 vm + 假时钟：首次调用只定基线不写桶 / 增量入桶 / 跨小时分桶 / 费用口径 / 48 小时裁剪 / 旧状态迁移）；新增 `tests/usage-hourly-ui.test.cjs`（8 项：有数据出图出表、无数据出占位、相同数据不重复重绘）；`tests/pages.test.js index.html` 场景失败 **0**、`tests/unit.test.js` **101/101**（需 `ACORN_PATH` 指向本机可用 acorn 8.19）。
+- **部署（已上线 .127，含一次控制台重启）**：`scp /tmp` → 两端 sha256 一致（server.js `30134ac7…`、index.html `c66cfd5c…`）→ 备份 `{server.js,index.html}.bak-hourly-1128` → `node --check` → `systemctl --user restart dsh-console`（新 MainPID 565233）。引擎是独立容器 `dsv41-tep4`（Up，不受影响）。上线实测：`/v1/internal/stats` 的 `billing.hours` 已出现当前小时桶（10:00：cached 3,577,216 / uncached 12,187 / out 22,076），`billing-state.json` 已持久化 `hours`；页面 r75 的「每小时用量」卡显示「近 1 个有记录的小时 · 11-28 10:00」、图一根堆叠柱、表一行 + 合计。
+- **已知边界**：本功能上线前的历史没有小时粒度（不回填）；小时桶随 stats 轮询累加，控制台停机期间的数据会在重启后第一拍按 lastRaw 增量补进**当前**小时（停机跨越小时边界时，这段增量会落在重启时刻所在小时）。
+- **改动件**：`patches/usage-hourly-1128.py`（幂等、`--check` 预演、自动备份）、`tests/usage-hourly.test.cjs`、`tests/usage-hourly-ui.test.cjs`。
+
 ### 2026-11-28 [kpi-bar-align-1128] 仪表盘 KPI 卡：全卡进度条统一到同一条水平线（页面 r74）
 - 需求：「仪表盘的进度条可否统一到统一水平线上，这样协调点？」
 - **问题（截图实锤）**：第一区「显存 / 内存」的条紧跟大数字（y≈205），第二区「GPU 利用率 · CPU」的条却在「数字 + 两行副标」之后（y≈241），错开约 22px；第三区「显卡功耗 · 温度」的副标又比别的区高出一行条的高度——四区各写各的，卡片看着散。

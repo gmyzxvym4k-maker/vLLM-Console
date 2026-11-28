@@ -7473,6 +7473,7 @@ const BILLING_ZERO_BUCKET = () => ({ cost: { cached_input: 0, uncached_input: 0,
 
 // ====== 每日费用明细（持久化，可手动删除） ======
 const BILLING_MAX_DAYS = 120; // 最多保留最近 120 个有费用的日期
+const BILLING_MAX_HOURS = 48; // [usage-hourly-1128] 每小时桶保留最近 48 小时（前端默认看 24 小时，多留一天便于跨夜核对）
 const BILLING_DAY_FIELDS = ['cached_input', 'uncached_input', 'output'];
 
 // 服务器本地日期 YYYY-MM-DD（与「每天」的直觉一致）
@@ -7486,6 +7487,20 @@ function ensureBillingDay(st, date) {
   if (!st.days || typeof st.days !== 'object') st.days = {};
   if (!st.days[date] || typeof st.days[date].cost !== 'object') st.days[date] = BILLING_ZERO_BUCKET();
   return st.days[date];
+}
+
+// [usage-hourly-1128] 每小时用量：桶键 = 服务器本地时间 `YYYY-MM-DD HH:00`。
+// 与每日桶同构（cost/tokens 三字段），同一笔增量进 day 桶时顺带记一份到这里。
+function billingHourKey(d) {
+  const t = d || new Date();
+  const p = n => String(n).padStart(2, '0');
+  return t.getFullYear() + '-' + p(t.getMonth() + 1) + '-' + p(t.getDate()) + ' ' + p(t.getHours()) + ':00';
+}
+
+function ensureBillingHour(st, hour) {
+  if (!st.hours || typeof st.hours !== 'object') st.hours = {};
+  if (!st.hours[hour] || typeof st.hours[hour].cost !== 'object') st.hours[hour] = BILLING_ZERO_BUCKET();
+  return st.hours[hour];
 }
 
 // 输出用：附加 total，按日期倒序
@@ -7510,6 +7525,28 @@ function buildBillingDays(st) {
   return days;
 }
 
+// [usage-hourly-1128] 输出用：附加 total（与 buildBillingDays 同构），键为 `YYYY-MM-DD HH:00`。
+function buildBillingHours(st) {
+  const hours = {};
+  for (const [hour, bk] of Object.entries((st && st.hours) || {})) {
+    const c = bk.cost || {}, tk = bk.tokens || {};
+    hours[hour] = {
+      cost: {
+        cached_input: c.cached_input || 0,
+        uncached_input: c.uncached_input || 0,
+        output: c.output || 0,
+        total: (c.cached_input || 0) + (c.uncached_input || 0) + (c.output || 0)
+      },
+      tokens: {
+        cached_input: tk.cached_input || 0,
+        uncached_input: tk.uncached_input || 0,
+        output: tk.output || 0
+      }
+    };
+  }
+  return hours;
+}
+
 // 09-06 性能修复：billing-state.json 原来每次 stats 请求都 readFileSync+writeFileSync
 // （accumulateBilling 内 load+save），前端 0.5s 轮询 → 每秒 2 次同步磁盘读写阻塞事件循环。
 // 改为内存缓存 + 5s 节流落盘。
@@ -7523,12 +7560,14 @@ function loadBillingState() {
       if (!st.history || typeof st.history.cost !== 'object') st.history = BILLING_ZERO_BUCKET();
       if (!st.lastRaw || typeof st.lastRaw !== 'object') st.lastRaw = {};
       if (!st.days || typeof st.days !== 'object') st.days = {};
+      if (!st.hours || typeof st.hours !== 'object') st.hours = {}; // [usage-hourly-1128]
       __billingStateMem = st;
       return st;
     }
   } catch (e) {}
   const st = { current: BILLING_ZERO_BUCKET(), history: BILLING_ZERO_BUCKET(), lastRaw: {} };
   st.days = {};
+  st.hours = {}; // [usage-hourly-1128]
   __billingStateMem = st;
   return st;
 }
@@ -7581,6 +7620,14 @@ function accumulateBilling(raw) {
     // 只保留最近 BILLING_MAX_DAYS 个有费用的日期
     const dayKeys = Object.keys(st.days).sort();
     while (dayKeys.length > BILLING_MAX_DAYS) delete st.days[dayKeys.shift()];
+    // [usage-hourly-1128] 同一笔增量再记一份到「当前小时」桶，并裁掉过老的桶
+    const hour = ensureBillingHour(st, billingHourKey());
+    for (const f of BILLING_DAY_FIELDS) {
+      hour.cost[f] = (hour.cost[f] || 0) + delta[f] / 1e6 * p[f];
+      hour.tokens[f] = (hour.tokens[f] || 0) + delta[f];
+    }
+    const hourKeys = Object.keys(st.hours).sort();
+    while (hourKeys.length > BILLING_MAX_HOURS) delete st.hours[hourKeys.shift()];
   }
   saveBillingState(st);
   return st;
@@ -15796,6 +15843,7 @@ const server = http.createServer(async (req, res) => {
               b.current = { cost: { ...st.current.cost, total: totalOf(st.current) }, tokens: st.current.tokens };
               b.history = { cost: { ...st.history.cost, total: totalOf(st.history) }, tokens: st.history.tokens };
               b.days = buildBillingDays(st); // 每日费用明细（持久化，可手动删除）
+              b.hours = buildBillingHours(st); // [usage-hourly-1128] 每小时用量（最近 48 小时）
               sg.billing = b;
               // 08-30 跨运行时聚合（与 vLLM 分支对称）：SGLang 主实例 + 所有 vLLM 实例
               // 各自成组进并发卡片——否则 vLLM 独占的卡（如 GPU0 的 vllm 8001）整组消失
@@ -16142,6 +16190,7 @@ const server = http.createServer(async (req, res) => {
             b.current = { cost: { ...st.current.cost, total: totalOf(st.current) }, tokens: st.current.tokens };
             b.history = { cost: { ...st.history.cost, total: totalOf(st.history) }, tokens: st.history.tokens };
             b.days = buildBillingDays(st); // 每日费用明细（持久化，可手动删除）
+            b.hours = buildBillingHours(st); // [usage-hourly-1128] 每小时用量（最近 48 小时）
             result.billing = b;
           }
 
@@ -16426,7 +16475,7 @@ const server = http.createServer(async (req, res) => {
         }
         saveBillingState(st);
         res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ success: true, deleted, days: buildBillingDays(st) }));
+        res.end(JSON.stringify({ success: true, deleted, days: buildBillingDays(st), hours: buildBillingHours(st) }));
       } catch (e) {
         res.writeHead(400, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ success: false, error: e.message }));

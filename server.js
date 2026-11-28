@@ -7473,7 +7473,7 @@ const BILLING_ZERO_BUCKET = () => ({ cost: { cached_input: 0, uncached_input: 0,
 
 // ====== 每日费用明细（持久化，可手动删除） ======
 const BILLING_MAX_DAYS = 120; // 最多保留最近 120 个有费用的日期
-const BILLING_MAX_HOURS = 48; // [usage-hourly-1128] 每小时桶保留最近 48 小时（前端默认看 24 小时，多留一天便于跨夜核对）
+const BILLING_MAX_HOURS = 720; // [usage-hourly-1128] 每小时桶保留最近 720 小时=30 天（[usage-daypick-1128] 起：每日明细可选任意一天查看该日每小时，保留窗口必须覆盖可选范围；720 桶 ≈ 100KB）
 const BILLING_DAY_FIELDS = ['cached_input', 'uncached_input', 'output'];
 
 // 服务器本地日期 YYYY-MM-DD（与「每天」的直觉一致）

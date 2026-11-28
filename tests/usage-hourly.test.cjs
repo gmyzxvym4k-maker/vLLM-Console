@@ -96,19 +96,24 @@ ok('每个桶都有 tokens/cost/total', () => {
   }
 });
 
-console.log('== 5) 48 小时保留窗口 ==');
-// 造 60 个旧小时桶，然后触发一次带增量的累加 → 应裁到 48
+console.log('== 5) 保留窗口（[usage-daypick-1128] 起 720 小时=30 天） ==');
+// 造 BILLING_MAX_HOURS+80 个旧小时桶，然后触发一次带增量的累加 → 应裁到保留窗口
+// （[usage-daypick-1128] 起窗口是 720 小时=30 天，测试按 api.BILLING_MAX_HOURS 动态造数）
 const st3 = api.loadBillingState();
-for (let i = 0; i < 60; i++) {
-  const hh = String(i % 24).padStart(2, '0');
-  const day = String(1 + Math.floor(i / 24)).padStart(2, '0');
-  st3.hours['2026-10-' + day + ' ' + hh + ':00'] = { cost: { cached_input: 1, uncached_input: 0, output: 0 }, tokens: { cached_input: 1, uncached_input: 0, output: 0 } };
+const _mkHour = (i) => {
+  const d = new Date(2026, 0, 1 + Math.floor(i / 24), i % 24, 0, 0);
+  const p2 = (n) => String(n).padStart(2, '0');
+  return d.getFullYear() + '-' + p2(d.getMonth() + 1) + '-' + p2(d.getDate()) + ' ' + p2(d.getHours()) + ':00';
+};
+const _extra = api.BILLING_MAX_HOURS + 80;
+for (let i = 0; i < _extra; i++) {
+  st3.hours[_mkHour(i)] = { cost: { cached_input: 1, uncached_input: 0, output: 0 }, tokens: { cached_input: 1, uncached_input: 0, output: 0 } };
 }
 NOW = new Date('2026-11-28T10:30:00+08:00').getTime();
 api.accumulateBilling({ cached: 2600000, uncached: 1000000, gen: 510000 });
 const st4 = api.loadBillingState();
 ok('保留最近 ' + api.BILLING_MAX_HOURS + ' 个桶', () => assert.strictEqual(Object.keys(st4.hours).length, api.BILLING_MAX_HOURS));
-ok('被裁掉的是最老的桶', () => assert.ok(!st4.hours['2026-10-01 00:00']));
+ok('被裁掉的是最老的桶', () => assert.ok(!st4.hours[_mkHour(0)]));
 
 console.log('== 6) 旧状态文件迁移（无 hours 字段） ==');
 fs.writeFileSync(statePath, JSON.stringify({ current: { cost: {}, tokens: {} }, history: { cost: {}, tokens: {} }, lastRaw: {}, days: { '2026-11-01': { cost: { cached_input: 1, uncached_input: 0, output: 0 }, tokens: { cached_input: 100, uncached_input: 0, output: 0 } } } }, null, 2));

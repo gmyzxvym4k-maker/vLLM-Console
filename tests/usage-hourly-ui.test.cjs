@@ -92,6 +92,9 @@ async function main() {
     },
   };
   w.renderUsageStats(billing);
+  // [usage-daypick-1128] 每小时用量跟随每日明细的选中日；dom-mock 虚拟时钟是 2023 年，
+  // 显式选中 fixture 里的 2026-11-28 再断言
+  w.selectUsageDay('2026-11-28');
   const tableHtml = w.document.getElementById('usageHoursTable').innerHTML;
   ok('明细表出现两条小时行', () => {
     assert.ok(tableHtml.includes('2026-11-28 08:00'), '缺 08:00 行');
@@ -102,35 +105,48 @@ async function main() {
     assert.ok(rec.fillRect >= 2, 'fillRect=' + rec.fillRect);
     assert.ok(rec.fillText.length > 4, 'fillText=' + rec.fillText.length);
   });
-  ok('hint 写明「有记录的小时」与时间范围', () => {
+  ok('hint 写明选中日期与「24 小时中 N 小时有记录」', () => {
     const hint = w.document.getElementById('usageHourHint').textContent;
-    assert.ok(/近 2 个有记录的小时/.test(hint), hint);
-    assert.ok(hint.includes('11-28 08:00'), hint);
+    assert.ok(hint.includes('2026-11-28'), hint);
+    assert.ok(hint.includes('24 小时中 2 小时有记录'), hint);
+  });
+  ok('每日明细行可点选且选中行高亮', () => {
+    const daysHtml = w.document.getElementById('usageDaysTable').innerHTML;
+    assert.ok(daysHtml.includes('data-day="2026-11-28"'), '缺 data-day');
+    assert.ok(daysHtml.includes('is-selected'), '缺选中高亮');
+    assert.ok(daysHtml.includes("selectUsageDay('2026-11-28')"), '缺点击 handler');
   });
 
-  console.log('== 2) 无数据：占位而不是空白 ==');
+  console.log('== 2) 选中无小时数据的日期：如实占位 ==');
   const rec2 = installCanvasRec(w);
-  w.renderUsageStats({
-    enabled: true, configured: true, currency: 'CNY', unit: '元',
-    price_per_1m: {}, history: { tokens: {}, cost: {} }, current: { tokens: {}, cost: {} },
-    days: {}, hours: {},
+  w.selectUsageDay('2026-11-27');
+  ok('明细表提示该日没有小时级记录', () => {
+    const h = w.document.getElementById('usageHoursTable').innerHTML;
+    assert.ok(h.includes('2026-11-27 没有小时级记录'), h.slice(0, 120));
   });
-  ok('明细表出现占位文案', () => {
-    assert.ok(w.document.getElementById('usageHoursTable').innerHTML.includes('暂无每小时用量记录'));
-  });
-  ok('图表画「暂无每小时用量数据」', () => {
-    assert.ok(rec2.fillText.some((t) => t.indexOf('暂无每小时用量数据') >= 0), JSON.stringify(rec2.fillText));
+  ok('图表画「没有小时级记录」', () => {
+    assert.ok(rec2.fillText.some((t) => t.indexOf('没有小时级记录') >= 0), JSON.stringify(rec2.fillText));
   });
 
-  console.log('== 3) 空数据重复喂不抖动（指纹去重） ==');
+  console.log('== 3) 切回有数据的日期：内容随选中日切换 ==');
   const rec3 = installCanvasRec(w);
-  w.renderUsageStats({
+  w.selectUsageDay('2026-11-28');
+  ok('切回 11-28 后表格恢复该日的小时行', () => {
+    const h = w.document.getElementById('usageHoursTable').innerHTML;
+    assert.ok(h.includes('2026-11-28 08:00') || h.includes('2026-11-28 09:00'), h.slice(0, 160));
+  });
+
+  console.log('== 4) 同日期同数据重复喂不抖动（指纹去重） ==');
+  const emptyBilling = {
     enabled: true, configured: true, currency: 'CNY', unit: '元',
     price_per_1m: {}, history: { tokens: {}, cost: {} }, current: { tokens: {}, cost: {} },
     days: {}, hours: {},
-  });
-  ok('相同空数据第二次不再重绘（fillRect/fillText 不增长）', () => {
-    assert.strictEqual(rec3.fillText.length, 0);
+  };
+  w.renderUsageStats(emptyBilling); // 先让页面进入「该日无记录」的稳定状态
+  const rec4 = installCanvasRec(w);
+  w.renderUsageStats(emptyBilling); // 同一份数据再喂一次：指纹未变，不应重绘
+  ok('相同数据第二次不再重绘（fillText 不增长）', () => {
+    assert.strictEqual(rec4.fillText.length, 0);
   });
 
   console.log('\n结果：通过 ' + pass + '，失败 ' + fail);

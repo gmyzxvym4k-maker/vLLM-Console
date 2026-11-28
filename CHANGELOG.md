@@ -18,6 +18,15 @@
 
 ---
 
+### 2026-11-28 [usage-ui-1128] 用量统计页界面/显示优化：长表收进滚动区、表头吸顶、汇总前置（页面 r76）
+- 需求：「优化界面和显示」。
+- **实测现状**（1600px 视口，r75）：每日明细把 68 天全量铺开，卡高 **2229px**、整页 **3541px**，刚加的「每小时用量」被推到 y≈3018；计费单价卡与「每日 Tokens 走势」同高 363px 但内容只有 4 行 + 图例，中部大片空白；只有 1 小时数据时 hint 写成「近 1 个有记录的小时 · 11-28 10:00 → 11-28 10:00」（首尾重复）。
+- **改法**：① 长表格统一收进 `.usage-scroll` 固定高度滚动区（每日 430px = 表头 + 12 整行、每小时 300px），`thead th` sticky 吸顶（背景用 `--bg-card` + inset 阴影，否则滚过的行会从表头底下透出来）；② 每日明细标题右侧新增汇总位「共 N 天 · 合计 X tokens · ¥Y」，不用拉到滚动区底部看合计行；③ 计费单价卡改 flex 列、图例 `margin-top:auto` 贴底；④ 表格行 hover 高亮（`rgba(128,128,128,.10)`，深浅色主题通用）；⑤ 每小时 hint 单小时只写一次时间。
+- **效果**：整页 **3541 → 1825px**、每日明细卡 **2229 → 513px**，两张明细表与汇总都落在一屏内；取数、轮询、指纹去重零改动。
+- **验证**：本地代理 + headless Chrome 对比 r75/r76（页面高度、卡片高度、`scrollHeight/clientHeight`、sticky 计算样式、hint 文案逐项核对）；`tests/usage-hourly-ui.test.cjs` **8/8**、`tests/pages.test.js index.html` 场景失败 **0**、`tests/unit.test.js` **101/101**。过程中发现本地代理把 `static/tailwind-build.css` 的 Content-Type 写死成 JSON，导致 `.hidden` 失效、所有标签页同时展开（截图误判的风险点），已改为透传上游 Content-Type 后复测。
+- **部署（已上线 .127，无需重启）**：`scp` → 两端 sha256 一致（`8938dc96…`）→ 备份 `index.html.bak-usageui-1128`（r75）→ 替换（864,169 字节）→ 线上实测 r76：pageH 1825、每日卡 513、滚动区 430/2170、sticky、汇总「共 68 天 · 合计 601.69 亿 tokens · ¥ 9485.51」。
+- **改动件**：`patches/usage-ui-1128.py`（幂等、`--check` 预演、自动备份）。
+
 ### 2026-11-28 [usage-hourly-1128] 用量统计新增「每小时用量」：每小时 Tokens 走势 + 小时明细（页面 r75）
 - 需求：「用量统计 标签每日用量下增加一个每小时用量」。
 - **后端（server.js）**：`billing-state.json` 新增 `hours` 桶，键 = `YYYY-MM-DD HH:00`（服务器本地时间），与每日同口径（cached / uncached / output tokens + 按入账时点单价算出的费用），同一笔增量在写 day 桶时顺带写 hour 桶；只保留最近 **48** 个小时（`BILLING_MAX_HOURS`）。`/v1/internal/stats` 的 `billing` 增加 `hours` 字段（vLLM / SGLang 两条分支都加），`/v1/internal/billing/days/delete` 也一并回传；`loadBillingState` 对旧状态文件自动补 `hours = {}`（旧 days/history 原样保留，无需迁移脚本）。

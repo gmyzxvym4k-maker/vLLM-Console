@@ -235,6 +235,33 @@
 
 **判障口径（通用）**：这类"页面在转但数字不动"的故障，第一步永远 `curl /v1/internal/client-ips` 看 `meta.logKind` / `meta.logParsable` / `meta.logFile`，第二步把 `lastSeen` 换算成本地时间与"引擎换栈/容器重建"的时间点比对——冻结时刻恰好等于某个架构变更时刻，就去找那个变更引入的**排除条件**，别在归属地解析、前端渲染上打转。
 
+### 14j. 「调用方 IP」只剩 127.0.0.1：源地址被 PNA 预检网关抹掉（12-01，已上线）
+
+**症状**：页面照常刷新（时间戳在走、`meta.logParsable=true`、无黄条），但**列表里最新一条停在某一天**（本例 11-29 22:43），此后再没有任何外部 IP；与此同时 `127.0.0.1` 的「模型调用」计数每分钟都在涨（把「显示本机回环」勾上就能看到）。看着像采集挂了，其实采集一直正常，**是网络层把调用方地址吃掉了**。
+
+**根因链**（这次一层的判据都不在代码里，必须往网络栈看）：
+1. 11-10 起有 `dsv41-cors-proxy.service`（`/home/ll/dsv41-cors-proxy.py`，监听 :8001）——它是给浏览器 **Private Network Access 预检**用的 CORS 网关（`Access-Control-Allow-Private-Network: true`，Starlette 不给这个头）。
+2. 11-30 10:08 起 `dsv41-pna-redirect.service` 才真正生效（单元 11-10 就建了，但此前没运行）：`iptables -t nat -A PREROUTING -i enp23s0 -p tcp --dport 8000 -j REDIRECT --to-ports 8001` —— LAN 进来打引擎 :8000 的流量**整体改道**到网关。
+3. 网关 `_proxy()` 用 `http.client.HTTPConnection("127.0.0.1", 8000)` **新建**连接转发，且当时**不带 `X-Forwarded-For`**；引擎 cmdline 里也没有 `--proxy-headers` / `--forwarded-allow-ips`。
+4. 于是 uvicorn 访问日志里所有调用方一律是 `127.0.0.1:xxxxx`，控制台只能如实照抄——**功能没坏，是它唯一能看到的东西变成了假的**。
+
+**铁证判据（30 秒出结论，别读代码猜）**：从另一台机器直连引擎打一个唯一路径
+```bash
+curl -s -o /dev/null -w "%{http_code}\n" "http://<引擎IP>:8000/cip-probe-$(date +%s)"
+ssh <引擎机> 'docker logs --timestamps --since 30s <容器> | grep cip-probe'
+```
+日志里若显示的是**探测机自己的 IP**，采集链路正常；若被记成 `127.0.0.1`，就是被 REDIRECT/反代抹掉了。再取一次证据：`iptables -t nat -L PREROUTING -n -v | grep <端口>`（看命中计数）+ `journalctl -u <pna-redirect 单元> | tail`（看规则是哪次开机加上的）。
+
+**修法**（[cip-gateway-1201]，网关 `ops/dsv41-cors-proxy.py` + `patches/patch-cip-gateway-1201.py`）：
+- 网关转发前补 `X-Forwarded-For`（追加而不是覆盖，保留上游已有的链），并把每个转发请求按 **uvicorn 同款格式**写一行访问日志到 `/home/ll/deploy/dsv41-gateway-access.log`（8MB 原地轮转；OPTIONS 预检不写，预检不是调用）。
+- **意外的关键发现**：vLLM 的 uvicorn 默认开着 `proxy_headers`（`forwarded_allow_ips` 含 127.0.0.1），所以**只要网关补上 XFF，引擎日志立刻显示真实 IP**，`192.168.1.36:0`（端口为 0 就是 XFF 取来的特征）——不需要给引擎加 `--proxy-headers`，**不需要重启引擎**。此前"要重启引擎 9 分钟"的判断是错的，先试 XFF，一分钟见分晓。
+- 控制台侧把网关日志做成**兜底源而不是并行源**：`cipEngineMark()` 按分钟窗口统计引擎源里「回环 model / 真实 model」的行数，回环占多数且**至少连着两发**才判 `blind=true`；判盲后引擎侧回环 model 行跳过、改由网关日志记账（网关新行先入 `pending`，**下一拍**再按 blind 决定记不记——同一拍里网关先跑、引擎后判，不延后一拍会让这批请求既被跳过又没补记）。
+- 为什么不让两个源直接并行记：**会双计**。12-01 上线首版就是这样，同一请求 192.168.1.36 的计数一次 +2。判据：发一个请求前后比对该 IP 的 `model` 增量必须正好为 1，且 `127.0.0.1` 的 `model` 不涨。
+
+**"第一发照记"的取舍**：`blind` 阈值取 `loop >= 2` 而不是 `loop >= 1`，因为网关源可能是缺席的（网关没跑 / 日志刚轮转首拍对齐末尾），宁可多记一条回环也不能把数据整个吞掉。
+
+**判障口径（通用，接 14i）**：14i 是「判据把数据源排除了」，14j 是「数据源本身看不到真值」——两者症状一样（真实 IP 冻结、时间戳照常）。区分办法只有一步：**看引擎日志里到底写的是什么 IP**。凡是系统里存在任何**反向代理/端口转发/NAT 改道**（`iptables REDIRECT`、`docker -p`、`socat`、nginx），就得先确认源地址在那一跳有没有被保住，再去查采集代码。
+
 ### 15. chroot 搭建的琐碎坑
 
 - bind mount 设备节点要用 **by-id 路径**（`/dev/disk/by-id/...`），裸 `/dev/nvmeXnY` 重启后可能换位（`start-flash-next-w4a16.sh.bak-byid-0919` 即修复前）。

@@ -12209,6 +12209,67 @@ async function gpuCtlHandle(req, res, urlObj) {
   return reply(404, { ok: false, msg: 'gpu-ctl: 未知路由' });
 }
 
+// ====== [manual-poweroff 1203] 控制台导航栏「⏻ 关机」按钮（手动立即关机）======
+// 需求：导航栏最右（⚙ 设置左侧）的「⏻ 关机」按钮 → 向控制台所在机（192.168.1.127）下发
+//       sudo shutdown -h now。
+// 提权链：gpu-ctl（/usr/local/bin，root:root 0755 + sudoers.d/ll-gpu-ctl NOPASSWD）新增
+//       poweroff 子命令：sync 落盘（最长等 8s）→ shutdown -h now（缺失则 systemctl poweroff）。
+//       server.js 以 ll 身份 execFile 该固定路径，不接受任何外部参数 → 无注入面。
+// 安全与可用性：
+//  · POST 走 /v1/internal/ 统一口令拦截（console-auth.json 存在时与其他控制面同规）；
+//  · 必须带确认串 confirm=SHUTDOWN（前后端双重，防裸 POST / 误触发）；
+//  · **先回 HTTP 回执、1.5s 后才真正执行**——shutdown 会立刻杀掉本进程，同步等待则响应
+//    发不出去，前端只能看到网络错误，分不清「已受理」与「失败」；
+//  · 5s 冷却窗口内重复请求 429（防连点/多标签重复排队）。
+// 日志前缀 [poweroff]，结果同步进 GET 状态的 last 字段供事后核对。
+const SYS_POWER_CONFIRM = 'SHUTDOWN';
+const SYS_POWER_DELAY_MS = 1500;
+const SYS_POWER_COOLDOWN_MS = 5000;
+let __sysPowerAcceptedAt = 0;
+let __sysPowerLast = null;
+
+async function sysPowerHandle(req, res, urlObj) {
+  const reply = (code, obj) => { res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8' }); res.end(JSON.stringify(obj)); };
+  const sub = urlObj.pathname.slice('/v1/internal/system-power'.length);
+  if (req.method === 'GET' && sub === '') {
+    return reply(200, {
+      ok: true,
+      host: require('os').hostname(),
+      confirm_required: SYS_POWER_CONFIRM,
+      cooldown_ms: SYS_POWER_COOLDOWN_MS,
+      pending: !!(__sysPowerAcceptedAt && Date.now() - __sysPowerAcceptedAt < SYS_POWER_COOLDOWN_MS),
+      last: __sysPowerLast,
+    });
+  }
+  if (req.method === 'POST' && sub === '/cmd') {
+    const body = await cpuCtlReadBody(req);
+    if (!body) return reply(400, { ok: false, msg: '请求体不是合法 JSON' });
+    if (String(body.action || '') !== 'shutdown') return reply(400, { ok: false, msg: "action 只允许 'shutdown'" });
+    if (String(body.confirm || '') !== SYS_POWER_CONFIRM) {
+      return reply(400, { ok: false, msg: "缺少确认串 confirm='" + SYS_POWER_CONFIRM + "'（防误触发）" });
+    }
+    const now = Date.now();
+    if (__sysPowerAcceptedAt && now - __sysPowerAcceptedAt < SYS_POWER_COOLDOWN_MS) {
+      return reply(429, { ok: false, msg: '关机指令刚刚已受理（冷却 ' + Math.ceil((SYS_POWER_COOLDOWN_MS - (now - __sysPowerAcceptedAt)) / 1000) + 's），不会重复下发' });
+    }
+    __sysPowerAcceptedAt = now;
+    const from = (req.socket && req.socket.remoteAddress) || '-';
+    console.warn('[poweroff] 收到手动关机请求（来源 ' + from + '）：' + SYS_POWER_DELAY_MS + 'ms 后执行 sudo gpu-ctl poweroff（sync + shutdown -h now）');
+    reply(200, { ok: true, accepted: true, ts: now, delay_ms: SYS_POWER_DELAY_MS, msg: '关机指令已受理，' + (SYS_POWER_DELAY_MS / 1000) + ' 秒后执行（先 sync 落盘）' });
+    setTimeout(() => {
+      gpuCtlRun(['poweroff'], 15000).then((r) => {
+        __sysPowerLast = { ts: Date.now(), ok: r.ok, output: String(r.output || '').slice(0, 500) };
+        console.warn('[poweroff] 执行结果：' + (r.ok ? '已下发 shutdown -h now（sync 完成）' : ('失败 — ' + String(r.output).slice(0, 300))));
+      }).catch((e) => {
+        __sysPowerLast = { ts: Date.now(), ok: false, output: String((e && e.message) || e).slice(0, 500) };
+        console.warn('[poweroff] 执行异常：' + String((e && e.message) || e));
+      });
+    }, SYS_POWER_DELAY_MS);
+    return;
+  }
+  return reply(404, { ok: false, msg: 'system-power: 未知路由' });
+}
+
 // ====== [gpu-hotshield 1009] GPU 高温自动关机守护 ======
 // 需求：任一张 GPU 温度 ≥ 阈值并持续一段时间 → 自动关闭当前电脑（控制台所在机）。
 // 设计：
@@ -13853,7 +13914,27 @@ function cipTouch(ip, ts) {
   if (ts) { if (!e.firstSeen) e.firstSeen = ts; e.lastSeen = Math.max(e.lastSeen || 0, ts); e.anchor = ts; }
   return e;
 }
-function cipIngestLine(line, ts) {
+// ---- [cip-gateway-1201] PNA CORS 网关访问日志源 ----
+// 2026-11-30 起 LAN→:8000 被 dsv41-pna-redirect.service 用 iptables REDIRECT 到 :8001 的
+// dsv41-cors-proxy（浏览器 Private Network Access 预检网关）。网关以 127.0.0.1 重连 backend，
+// 引擎访问日志里的调用方因此一律是 127.0.0.1；真实地址只剩网关自己这份访问日志
+// （2026-12-01 实锤：Mac 直连 :8000 的一发请求在容器日志里记成 127.0.0.1）。
+// 网关行格式镜像 uvicorn，所以复用下面同一个 CIP_ACCESS_RE 解析。
+const CIP_GATEWAY_LOG = path.join(__dirname, 'dsv41-gateway-access.log');
+const cipGw = { ino: null, offset: 0, residue: '', active: false, lines: 0, lastAt: 0, pending: [] };
+// 引擎源是否仍在把 model 调用记成回环。网关补上 X-Forwarded-For 后，vLLM 的 uvicorn
+// （proxy_headers 默认开、forwarded_allow_ips 含 127.0.0.1）已能显示真实 IP，
+// 此时再用网关日志记账就是双计；只有引擎源持续只吐回环行（XFF 失效/版本改动）才切成网关源。
+const cipEngine = { loop: 0, real: 0, win: 0, blind: false };
+function cipEngineMark(isLoop) {
+  const w = Math.floor(Date.now() / 60000);
+  if (cipEngine.win !== w) { cipEngine.win = w; cipEngine.loop = 0; cipEngine.real = 0; }
+  if (isLoop) cipEngine.loop++; else cipEngine.real++;
+  // 回环占多数、且至少连着两发，才算「引擎源失明」：第一发永远照记，宁可多记一条也不能
+  // 在网关源缺席（网关没跑/日志轮转首拍）时把数据整个吞掉；偶发本机直连不该触发切换。
+  cipEngine.blind = cipEngine.loop >= 2 && cipEngine.loop >= cipEngine.real;
+}
+function cipIngestLine(line, ts, src) {
   const m = CIP_ACCESS_RE.exec(line);
   if (!m) return;
   const ip = cipNormalizeIp(m[1]);
@@ -13861,7 +13942,13 @@ function cipIngestLine(line, ts) {
   const kind = cipPathKind(m[4]);
   // 代理转发的生成请求已在代理入口按真实 IP 计过，引擎侧回环行对账后跳过（仅对带时间戳的实时行对账）
   if (kind === 'model' && ts && cipNetClass(ip) === 'loopback' && cipProxyPending > 0) { cipProxyPending--; return; }
+  // [cip-gateway-1201] 引擎源失明判定：只统计真实来源（网关源与代理对账过的行不算，否则会自己把自己
+  // 判成「看得见」而永不切换）。blind 为真时，引擎侧回环 model 行改由网关日志记账，这里跳过以防双计。
+  const cipLoop = cipNetClass(ip) === 'loopback';
+  if (src !== 'gateway' && kind === 'model') cipEngineMark(cipLoop);
+  if (kind === 'model' && src !== 'gateway' && cipEngine.blind && cipLoop) return;
   const e = cipTouch(ip, ts || 0);
+  if (src === 'gateway' && kind === 'model') e.viaProxy = true;
   if (kind === 'model') e.model++; else if (kind === 'probe') e.probe++; else e.other++;
   const key = m[3] + ' ' + String(m[4]).split('?')[0];
   e.paths[key] = (e.paths[key] || 0) + 1;
@@ -13997,7 +14084,7 @@ function cipDockerTick(cid) {
       if (cipDocker.seen.has(key)) continue;
       cipDocker.seen.set(key, ts);
       if (ts > maxTs) maxTs = ts;
-      cipIngestLine(body, ts);
+      cipIngestLine(body, ts, 'docker');
     }
     if (maxTs > (cipDocker.since || 0)) cipDocker.since = maxTs;
     if (cipDocker.seen.size > 12000) {  // 只留最近 6000 条（远大于 2s 回看窗内的行数）
@@ -14006,8 +14093,54 @@ function cipDockerTick(cid) {
     }
   }).catch(() => { cipDocker.busy = false; });
 }
+// [cip-gateway-1201] 网关访问日志增量采集（兜底源）。与文件源的三点不同：
+//  · 行内没有时间戳 → lastSeen 取记账时观测时刻（页面口径已注明精度 ±轮询间隔）；
+//  · 判「网关在跑」用 mtime 10 分钟内仍在更新，停机后陈旧文件不得冒充实时来源；
+//  · 首次/轮转（inode 变）对齐到文件末尾，只采新增：历史部分引擎源已经记过。
+// 记账要延后一拍：本拍读到的行先入 pending，等引擎源判定完 blind 再决定记不记，
+// 否则「拍 N 网关先跑(还不知道失明)、拍 N 引擎才判出失明」会让这批请求既跳过又没补记。
+function cipGatewayTick() {
+  let st = null;
+  try { st = fs.statSync(CIP_GATEWAY_LOG); } catch (e) {
+    cipGw.active = false; cipGw.pending = []; return;
+  }
+  cipGw.active = (Date.now() - st.mtimeMs) < 10 * 60000;
+  if (cipGw.ino !== st.ino) { cipGw.ino = st.ino; cipGw.offset = st.size; cipGw.residue = ''; cipGw.pending = []; return; }
+  if (st.size < cipGw.offset) cipGw.offset = 0;  // 被截断/原地重写
+  const need = st.size - cipGw.offset;
+  if (need > 0) {
+    const cap = Math.min(need, 1 << 20);
+    let fd;
+    try {
+      fd = fs.openSync(CIP_GATEWAY_LOG, 'r');
+      const buf = Buffer.allocUnsafe(cap);
+      const got = fs.readSync(fd, buf, 0, cap, cipGw.offset);
+      cipGw.offset += got;
+      const data = cipGw.residue + buf.toString('utf8', 0, got);
+      const nl = data.lastIndexOf('\n');
+      if (nl < 0) { cipGw.residue = data.slice(0, 4096); }
+      else {
+        cipGw.residue = data.slice(nl + 1).slice(0, 4096);
+        for (const ln of data.slice(0, nl).split('\n')) {
+          if (ln.indexOf(' - "') > 0) { cipGw.pending.push(ln); cipGw.lines++; }
+        }
+        if (cipGw.pending.length > 2000) cipGw.pending = cipGw.pending.slice(-2000);
+      }
+    } catch (e) { /* 文件被占/消失：下一拍重试 */ } finally { if (fd != null) { try { fs.closeSync(fd); } catch (e) {} } }
+  }
+  if (!cipGw.pending.length) return;
+  const take = cipGw.pending; cipGw.pending = [];
+  // 引擎源看得见真实来源（XFF 生效）时不重复记账；引擎源失明才用网关这份补上。
+  const engineOk = !!(cipLastSrc && (cipLastSrc.docker || cipLastSrc.file));
+  if (!cipEngine.blind && engineOk) return;
+  const now = Date.now();
+  let n = 0;
+  for (const ln of take) { cipIngestLine(ln, now, 'gateway'); n++; }
+  if (n) cipGw.lastAt = now;
+}
 function cipTick() {
   cipLoadCfg();
+  try { cipGatewayTick(); } catch (e) {}   // [cip-gateway-1201] 与引擎源选择无关，每拍恒采
   const src = cipLogFile();
   if (!src) { cipTail.file = null; return; }
   if (src.slice(0, 7) === 'docker:') {   // [cip-docker-1125] 容器引擎：走 docker logs 增量（异步，不阻塞本拍）
@@ -14114,6 +14247,7 @@ function cipStatus() {
   const logParsable = (kind === 'file') || (kind === 'docker');
   return { ok: true, now, windowSec: cipCfg.activeWindowSec, totals, ips: list, meta: {
     logFile: cipTail.file || (cipLastSrc && cipLastSrc.file) || null, logKind: kind, logParsable,
+    gateway: { log: CIP_GATEWAY_LOG, active: cipGw.active, offset: cipGw.offset, lines: cipGw.lines, lastAt: cipGw.lastAt || null, blind: cipEngine.blind, engineLoop: cipEngine.loop, engineReal: cipEngine.real },
     proxyPending: cipProxyPending, geoPending: cipGeoQueue.size, geoEnabled: cipCfg.geoEnabled,
     seeded: cipTail.seeded, config: cipCfg } };
 }
@@ -16872,6 +17006,16 @@ const server = http.createServer(async (req, res) => {
   //   pl 成功后同步改写 gpu-power-limit.service 的 drop-in（09-26 铁律：不改 PL 重启必被打回）。
   if (pathname === '/v1/internal/gpu-ctl' || pathname.startsWith('/v1/internal/gpu-ctl/')) {
     return gpuCtlHandle(req, res, urlObj).catch((e) => {
+      try { res.writeHead(500, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ ok: false, error: String((e && e.message) || e) })); } catch (_) {}
+    });
+  }
+
+  // === 手动关机 API（[manual-poweroff 1203]：导航栏「⏻ 关机」→ sync + sudo shutdown -h now）===
+  // GET  /v1/internal/system-power        只读状态（主机名/确认串/冷却/last 执行结果）
+  // POST /v1/internal/system-power/cmd    {action:'shutdown', confirm:'SHUTDOWN'}
+  //   先回执、1.5s 后执行；5s 冷却防连点；POST 受 /v1/internal/ 口令拦截。
+  if (pathname === '/v1/internal/system-power' || pathname.startsWith('/v1/internal/system-power/')) {
+    return Promise.resolve(sysPowerHandle(req, res, urlObj)).catch((e) => {
       try { res.writeHead(500, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ ok: false, error: String((e && e.message) || e) })); } catch (_) {}
     });
   }

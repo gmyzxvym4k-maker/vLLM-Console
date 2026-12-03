@@ -18,6 +18,18 @@
 
 ---
 
+### 2026-12-03 [manual-poweroff-1203] 导航栏新增「⏻ 关机」按钮（向 .127 下发 sudo shutdown -h now）
+- 需求：「红框位置增加一个向 127 发送 sudo shutdown now 的关机按钮」（截图红框＝导航栏最右、⚙ 设置左侧的空档）。
+- **前端**（`index.html`，页面版本 `20261203-r79`）：导航栏新增 `⏻ 关机`（红色，独立 class `nav-poweroff`，不进 `.nav-tab` 集合——`switchTab` 只认 `.nav-tab[data-tab]`；`margin-left:auto` 从齿轮移到本按钮，「关机 + 设置」整组贴右，空白留在标签与关机之间＝截图红框位置）。点击弹二次确认（目标机 192.168.1.127／将执行 `sudo shutdown -h now`／先 sync 落盘 ≤8s／「此操作不可撤销」）；受理后全屏「正在关闭…」并把按钮置 `is-busy` 自锁。失败分支（400/401/429/网络不通）如实回显并解锁按钮，绝不把断连误报成失败。
+- **后端**（`server.js` 新增 `[manual-poweroff 1203]` 模块 + 路由）：`GET /v1/internal/system-power`（只读：hostname/确认串/冷却/last 执行结果）、`POST /v1/internal/system-power/cmd {action:'shutdown', confirm:'SHUTDOWN'}`。**先回 HTTP 回执、1.5s 后才执行**——shutdown 会立刻杀掉控制台进程，同步等待会让前端只看到网络错误、分不清「已受理」与「失败」；5s 冷却内重复请求 429；只 execFile 固定路径 `/usr/local/bin/gpu-ctl` 的 `poweroff` 子命令（无外部参数、无注入面）；POST 走既有的 `/v1/internal/` 口令拦截（与其他控制面同规）。
+- **关机脚本**（`gpu-ctl` 新增 `poweroff [--dry-run]`）：`sync &` + 8s 上限等待 → `shutdown -h now`（`/sbin/shutdown` → systemctl 兼容层；缺失时回落 `systemctl poweroff`）；写 `/run/manual-poweroff.reason`，与高温保护的 `/run/gpu-hotshield-halt.reason` 区分。走既有 sudoers `NOPASSWD: /usr/local/bin/gpu-ctl *` 白名单，零 sudoers 改动；`--dry-run` 为部署后安全验证入口。
+- **验证**：`node --check server.js`（本地+线上副本）、index.html 全量内联脚本 `node --check` 0 错；`tests/poweroff-api.test.cjs` 6/6（GET 只读／缺确认串 400 且不排定时器／action 非法 400／合法请求先回执后执行且只调 `poweroff`／5s 冷却 429／未知路由 404）、`tests/poweroff-ui.test.cjs` 5/5（弹窗文案齐全／受理成功显示执行态并自锁／400 回显解锁／网络失败回显／429 透传）。线上实测：`GET /v1/internal/system-power` → `{ok:true,host:"ll-desktop",confirm_required:"SHUTDOWN",pending:false}`；缺确认串与错确认串均 400；`gpu-ctl poweroff --dry-run` 经 ssh 与 `execFile` 两条链实测提权正常；页面含 `navPoweroff` / `⏻ 关机` / 版本 `20261203-r79`；引擎容器 `dsv41-tep4` 未受影响（重启 dsh-console 前后仍 Up 15 hours）。
+- **安全边界（须知）**：`console-auth.json` 仍是 disabled 状态、8889 监听 `0.0.0.0`，因此**局域网内任何能打开控制台的人都能点这个按钮关机**（确认串 `SHUTDOWN` 在页面源码里可读，只防误调用、不防恶意）。要收紧就把 `console-auth.json.disabled-0926` 改回 `console-auth.json`（5 秒热生效、无需重启），届时所有 POST 需带口令。
+- **部署（已上线 .127）**：`server.js` `a8751348…`（线上基线 `27ae1c75…` + 本补丁）、`index.html` `e7e132a8…`、`/usr/local/bin/gpu-ctl` `66a5cb6e…`；备份 `server.js.bak-poweroff-1203-20261203-224701`、`index.html.bak-poweroff-1203-20261203-224701`、`/usr/local/bin/gpu-ctl.bak-poweroff-1203-20261203-224654`；重启 dsh-console（引擎容器独立，不受影响）。
+- **改动件**：`patches/manual-poweroff-1203.py`、`tests/poweroff-api.test.cjs`、`tests/poweroff-ui.test.cjs`。
+
+---
+
 ### 2026-11-28 [gpu-bench-ui-1128] 卡算力页 UI 优化：算力表三列对齐、测试表加合计、KPI 补实测合计
 - 需求：「优化UI显示」（承接上一版卡算力页的各类型算力与算力测试）。
 - **「各类算力」表重做**：原本 7 行 flex 两端对齐（label 左、值右、中间大片空白），改成**三列网格表**——「类型 / 芯片表档 / 观测加速档」，数字列右对齐、等宽；加 **CUDA Core / Tensor Core** 分组小标题；标题补「架构折算，实测见算力测试」。

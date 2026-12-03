@@ -160,6 +160,34 @@ case "${1:-}" in
     echo "已下发关机（sync 完成，systemctl poweroff）"
     exec systemctl poweroff
     ;;
+  poweroff)
+    # [manual-poweroff 1203] 控制台导航栏「⏻ 关机」按钮的执行末端：向本机下发立即关机。
+    # 与 halt 的区别：reason 文件区分「手动关机」（halt = GPU 高温保护专用）；
+    # 命令按用户口径用 shutdown -h now（systemd 兼容层，缺失时回落 systemctl poweroff）；
+    # 同样先 sync 落盘（最长等 8s），保护模型权重/日志/追踪文件。
+    # 不可逆操作：二次确认、1.5s 延迟、5s 冷却与 HTTP 回执全部在调用方（server.js）完成。
+    # --dry-run 只打印将执行的命令、不关机，用于部署后链路验证。
+    DRY=0
+    [[ "${2:-}" == "--dry-run" ]] && DRY=1
+    if (( DRY )); then
+      echo "[dry-run] 将执行：sync（≤8s）→ shutdown -h now（本机 root，不实际执行）"
+      exit 0
+    fi
+    { date '+%F %T'; echo "手动关机（vLLM 控制台导航栏按钮发起，sudo shutdown -h now）"; } > /run/manual-poweroff.reason 2>/dev/null
+    sync &
+    SYNC_PID=$!
+    # sync 最长等 8s：存储栈卡住时也要保障关机时效（同 halt 口径）
+    ( sleep 8; kill "$SYNC_PID" 2>/dev/null ) &
+    WAITER=$!
+    wait "$SYNC_PID" 2>/dev/null
+    kill "$WAITER" 2>/dev/null
+    if command -v shutdown >/dev/null 2>&1; then
+      echo "已下发关机（sync 完成，shutdown -h now）"
+      exec shutdown -h now
+    fi
+    echo "已下发关机（sync 完成，systemctl poweroff；shutdown 命令缺失）"
+    exec systemctl poweroff
+    ;;
   help|"")
     cat <<'EOH'
 用法: gpu-ctl <命令>
@@ -169,6 +197,7 @@ case "${1:-}" in
   unlock [卡]            解除频率锁
   persist-pl <瓦>        写开机持久化 drop-in（pl-console.conf 的 Environment=PL）
   halt                   sync 落盘后关机（GPU 高温保护专用，不可逆）
+  poweroff [--dry-run]   sync 落盘后立即关机（控制台「⏻ 关机」按钮；--dry-run 只打印不执行）
 EOH
     ;;
   *)

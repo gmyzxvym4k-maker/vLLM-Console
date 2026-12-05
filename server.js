@@ -14327,6 +14327,413 @@ if (!global.__gpuEccTimer) {
 // ==== [gpu-ecc-1108] END module ====
 
 
+// ====== [mem-ecc-1205] 系统内存 ECC 报错监控（硬件监视页）======
+// 需求（2026-12-05 用户）：硬件监视标签增加内存 ECC 报错监控。
+// 数据源两路，语义不同、绝不混算：
+//   ① EDAC sysfs（/sys/devices/system/edac/mc/mc*/）—— sb_edac 驱动维护的控制器级 CE/UE 计数，
+//      含逐 DIMM 归因（dimm_ce_count / dimm_ue_count）与 ECC 模式（本机 S4ECD4ED、x4 器件）。
+//      口径 = 本开机（驱动加载以来；seconds_since_reset 可证，每次开机清零）。
+//   ② rasdaemon（/var/lib/rasdaemon/ras-mc_event.db → mce_record 表）—— 内核 MCE 历史，跨重启持久，
+//      含精确时间/通道/错误类型；但只有通道级（CHANNEL0/1）不能精确到 DIMM，且只记 MCE 事件，
+//      与 EDAC 的轮询计数不是同一套数，**不可相加**。
+// 两路均 ll 直接可读（sysfs r--r--r--、db rw-r--r--），零提权、零 sudoers 改动。
+// 诚实性：缺失一律 null（前端 --），不以 0 冒充「没有错误」；无 EDAC = 该平台不具备此监控能力。
+// 事件：EDAC 计数增长即落一条（带差分），计数倒退判为新一轮（落 reset 并重锚），绝不读成「错误变少」；
+//      落盘 mem-ecc-events.jsonl（环形 maxRecords），观测基线落盘 mem-ecc-state.json（控制台重启不丢）。
+// 配置 mem-ecc.json mtime 热加载（缺省启用 / 15s 一拍 / 保留 500 条）。
+// API：GET /v1/internal/mem-ecc、POST .../cmd {action: save|clear|rebase|rescan}（POST 走口令拦截同规）。
+const MEMECC_EDAC_ROOT = '/sys/devices/system/edac/mc';
+const MEMECC_MCE_DB = '/var/lib/rasdaemon/ras-mc_event.db';
+const MEMECC_CONFIG_PATH = path.join(__dirname, 'mem-ecc.json');
+const MEMECC_STATE_PATH = path.join(__dirname, 'mem-ecc-state.json');
+const MEMECC_EVENTS_PATH = path.join(__dirname, 'mem-ecc-events.jsonl');
+const MEMECC_TICK_MS = 5000;
+const MEMECC_DEFAULTS = { enabled: true, pollSec: 15, maxRecords: 500 };
+let __memCfg = Object.assign({ mtime: -1 }, MEMECC_DEFAULTS);
+let __memState = null;
+let __memBusy = false;
+let __memLastPollAt = 0;
+let __mem = { edac: null, mce: null, events: [], keys: {}, appends: 0, pollError: null, mceError: null };
+
+function memEccCfg() {
+  try {
+    const st = fs.statSync(MEMECC_CONFIG_PATH);
+    if (st.mtimeMs !== __memCfg.mtime) {
+      const j = JSON.parse(fs.readFileSync(MEMECC_CONFIG_PATH, 'utf8'));
+      const clamp = (v, lo, hi, dft) => { const n = parseInt(v, 10); return Number.isFinite(n) ? Math.max(lo, Math.min(hi, n)) : dft; };
+      __memCfg = {
+        mtime: st.mtimeMs,
+        enabled: j.enabled !== false,
+        pollSec: clamp(j.pollSec, 5, 3600, MEMECC_DEFAULTS.pollSec),
+        maxRecords: clamp(j.maxRecords, 50, 20000, MEMECC_DEFAULTS.maxRecords),
+      };
+    }
+  } catch (e) { /* 文件缺失/损坏：保持上一次值（首跑即缺省） */ }
+  return __memCfg;
+}
+function memEccSaveCfg(patch) {
+  const cur = memEccCfg();
+  const next = Object.assign({}, MEMECC_DEFAULTS, cur, patch);
+  const out = { enabled: next.enabled !== false, pollSec: next.pollSec, maxRecords: next.maxRecords };
+  fs.writeFileSync(MEMECC_CONFIG_PATH, JSON.stringify(out, null, 2));
+  return memEccCfg();
+}
+function memEccState() {
+  if (__memState && __memState.anchors && typeof __memState.anchors === 'object') return __memState;
+  try {
+    const j = JSON.parse(fs.readFileSync(MEMECC_STATE_PATH, 'utf8'));
+    if (j && typeof j === 'object' && j.anchors && typeof j.anchors === 'object') { __memState = j; return __memState; }
+  } catch (e) { /* 首跑无文件/损坏 → 重建 */ }
+  __memState = { version: 1, initialized_at: Date.now(), anchors: {}, mce_max_id: null };
+  return __memState;
+}
+function memEccSaveState() {
+  try {
+    const tmp = MEMECC_STATE_PATH + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify(memEccState(), null, 2));
+    fs.renameSync(tmp, MEMECC_STATE_PATH);
+  } catch (e) { console.warn('[mem-ecc] 状态落盘失败（忽略）：' + String((e && e.message) || e)); }
+}
+function memEccRd(p) { try { return fs.readFileSync(p, 'utf8').trim(); } catch (e) { return null; } }
+function memEccNum(p) { const s = memEccRd(p); if (s == null || s === '') return null; const n = Number(s); return Number.isFinite(n) ? n : null; }
+
+// ---- ① EDAC sysfs（同步读，单次几十字节，15s 一拍）----
+function memEccReadEDAC(now) {
+  let entries;
+  try { entries = fs.readdirSync(MEMECC_EDAC_ROOT); }
+  catch (e) { return { supported: false, reason: '无 EDAC 子系统（' + ((e && e.code) || '未知') + '）', at: now, mcs: [] }; }
+  const mcs = [];
+  for (const name of entries.filter((n) => /^mc\d+$/.test(n)).sort()) {
+    const base = path.join(MEMECC_EDAC_ROOT, name);
+    const mc = {
+      id: name,
+      name: memEccRd(path.join(base, 'mc_name')),
+      size_mb: memEccNum(path.join(base, 'size_mb')),
+      ce: memEccNum(path.join(base, 'ce_count')),
+      ue: memEccNum(path.join(base, 'ue_count')),
+      ce_noinfo: memEccNum(path.join(base, 'ce_noinfo_count')),
+      ue_noinfo: memEccNum(path.join(base, 'ue_noinfo_count')),
+      since_reset_s: memEccNum(path.join(base, 'seconds_since_reset')),
+      dimms: [],
+    };
+    let dnames = [];
+    try { dnames = fs.readdirSync(base).filter((n) => /^dimm\d+$/.test(n)).sort(); } catch (e) {}
+    for (const dn of dnames) {
+      const db = path.join(base, dn);
+      mc.dimms.push({
+        id: dn,
+        label: memEccRd(path.join(db, 'dimm_label')),
+        size_mb: memEccNum(path.join(db, 'size')),
+        ce: memEccNum(path.join(db, 'dimm_ce_count')),
+        ue: memEccNum(path.join(db, 'dimm_ue_count')),
+        edac_mode: memEccRd(path.join(db, 'dimm_edac_mode')),
+        dev_type: memEccRd(path.join(db, 'dimm_dev_type')),
+      });
+    }
+    mcs.push(mc);
+  }
+  return { supported: mcs.length > 0, reason: mcs.length ? null : 'EDAC 读到 0 个内存控制器（驱动未加载或平台不支持）', at: now, mcs };
+}
+
+// ---- ② rasdaemon MCE 历史（放弃式 spawn，绝不阻塞事件循环）----
+// 位义（Intel MCi_STATUS）：bit63=VAL、bit61=UC（不可纠正）、bit58=PCC（可纠正）。
+// SQLite 里 status 是 64 位有符号，算术右移仍能正确取到目标位（本机 7738 条实测 UC=0 / PCC=7717）。
+function memEccParseMCE(out, now) {
+  const SEP = '\u001f';
+  const mce = { available: true, at: now, total: 0, ce: null, ue: null, first: null, last: null, days: [], groups: [], recent: [], last24h: null, error: null };
+  const dayMap = new Map();
+  let ok = false;
+  for (const ln of String(out == null ? '' : out).split('\n')) {
+    if (!ln) continue;
+    const p = ln.split(SEP);
+    if (p[0] === 'AGG') {
+      ok = true;
+      mce.total = p[1] != null && p[1] !== '' ? Number(p[1]) : null;
+      mce.ue = p[2] != null && p[2] !== '' ? Number(p[2]) : null;
+      mce.ce = p[3] != null && p[3] !== '' ? Number(p[3]) : null;
+      mce.first = p[4] || null;
+      mce.last = p[5] || null;
+    } else if (p[0] === 'DAY') {
+      const n = Number(p[2]) || 0;
+      dayMap.set(p[1], { day: p[1], n: n, ue: p[3] != null && p[3] !== '' ? Number(p[3]) : null });
+    } else if (p[0] === 'GRP') {
+      mce.groups.push({ msg: p[1] || '', n: Number(p[2]) || 0, ue: p[3] != null && p[3] !== '' ? Number(p[3]) : null, first: p[4] || null, last: p[5] || null });
+    } else if (p[0] === 'RCN') {
+      mce.recent.push({ id: Number(p[1]) || null, ts: p[2] || null, msg: p[3] || '', ue: Number(p[4]) || 0, ce: Number(p[5]) || 0, loc: p[6] || '' });
+    }
+  }
+  mce.days = Array.from(dayMap.values()).sort((a, b) => (a.day < b.day ? 1 : -1));
+  // 近 24 小时：按本地日期键比较（含昨天，宁可宽松也不漏报）
+  const fmtDay = (ms) => { const d = new Date(ms); return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); };
+  const since = fmtDay(now - 24 * 3600 * 1000);
+  mce.last24h = mce.days.filter((d) => d.day >= since).reduce((s, d) => s + (d.n || 0), 0);
+  if (!ok) { mce.available = false; mce.error = 'rasdaemon 查询无结果'; }
+  return mce;
+}
+async function memEccReadMCE(now) {
+  try { fs.statSync(MEMECC_MCE_DB); }
+  catch (e) { return { available: false, at: now, reason: '无 rasdaemon 历史库（' + ((e && e.code) || '未知') + '）' }; }
+  const SEP = '\u001f';
+  const sql = [
+    "SELECT 'AGG', COUNT(*), SUM(CASE WHEN (status>>61)&1 THEN 1 ELSE 0 END), SUM(CASE WHEN (status>>58)&1 THEN 1 ELSE 0 END), COALESCE(MIN(timestamp),''), COALESCE(MAX(timestamp),'') FROM mce_record;",
+    "SELECT 'DAY', substr(timestamp,1,10), COUNT(*), SUM(CASE WHEN (status>>61)&1 THEN 1 ELSE 0 END) FROM mce_record GROUP BY substr(timestamp,1,10) ORDER BY substr(timestamp,1,10) DESC LIMIT 14;",
+    "SELECT 'GRP', error_msg, COUNT(*), SUM(CASE WHEN (status>>61)&1 THEN 1 ELSE 0 END), COALESCE(MIN(timestamp),''), COALESCE(MAX(timestamp),'') FROM mce_record GROUP BY error_msg ORDER BY COUNT(*) DESC LIMIT 12;",
+    "SELECT 'RCN', id, timestamp, error_msg, (status>>61)&1, (status>>58)&1, COALESCE(mc_location,'') FROM mce_record ORDER BY id DESC LIMIT 20;",
+  ].join('\n');
+  const out = await spawnCollect('sqlite3', ['-separator', SEP, MEMECC_MCE_DB, sql], 8000, false);
+  if (out == null) return { available: false, at: now, reason: 'sqlite3 查询失败/超时（rasdaemon 库不可读）' };
+  return memEccParseMCE(out, now);
+}
+
+// ---- 采样与事件 ----
+function memEccIngest(ev) {
+  if (!ev || typeof ev !== 'object' || ev.ts == null) return;
+  __mem.events.push(ev);
+  const cfg = memEccCfg();
+  while (__mem.events.length > cfg.maxRecords) {
+    const drop = __mem.events.shift();
+    if (drop && drop.k) delete __mem.keys[drop.k];
+  }
+}
+function memEccEmit(ev) {
+  memEccIngest(ev);
+  __mem.appends++;
+  try {
+    fs.appendFileSync(MEMECC_EVENTS_PATH, JSON.stringify(ev) + '\n');
+    if (__mem.appends >= memEccCfg().maxRecords) {
+      fs.writeFileSync(MEMECC_EVENTS_PATH, __mem.events.map((r) => JSON.stringify(r)).join('\n') + (__mem.events.length ? '\n' : ''));
+      __mem.appends = 0;
+    }
+  } catch (e) { console.warn('[mem-ecc] 事件落盘失败（内存记录保留）：' + String((e && e.message) || e)); }
+  console.warn('[mem-ecc] ' + (ev.msg || ev.kind));
+}
+function memEccLoadExisting() {
+  try {
+    const size = fs.statSync(MEMECC_EVENTS_PATH).size;
+    if (!size) return;
+    const win = Math.min(size, 262144);
+    const buf = Buffer.alloc(win);
+    const fd = fs.openSync(MEMECC_EVENTS_PATH, 'r');
+    try { fs.readSync(fd, buf, 0, win, size - win); } finally { fs.closeSync(fd); }
+    const lines = buf.toString('utf8').split('\n');
+    if (size > win) lines.shift();
+    for (const ln of lines) { if (!ln.trim()) continue; try { memEccIngest(JSON.parse(ln)); } catch (e) {} }
+    const cfg = memEccCfg();
+    while (__mem.events.length > cfg.maxRecords) __mem.events.shift();
+    __mem.appends = __mem.events.length;
+  } catch (e) {
+    if (!e || e.code !== 'ENOENT') console.warn('[mem-ecc] 历史读取失败（从空记录开始）：' + String((e && e.message) || e));
+  }
+}
+function memEccApplyEdac(frame, now) {
+  const st = memEccState();
+  const hasBase = Object.keys(st.anchors).length > 0;
+  const next = {};
+  const emit = (kind, scope, key, label, from, to) => {
+    const delta = (to != null && from != null) ? to - from : null;
+    const k = kind + '|' + key + '|' + to;
+    if (__mem.keys[k]) return;
+    __mem.keys[k] = 1;
+    memEccEmit({ ts: now, kind: kind, scope: scope, key: key, label: label, from: from, to: to, delta: delta, k: k,
+      msg: (label || key) + ' ' + kind.toUpperCase() + ' ' + (from == null ? '--' : from) + ' → ' + (to == null ? '--' : to) });
+  };
+  for (const mc of frame.mcs) {
+    next[mc.id] = { ce: mc.ce, ue: mc.ue };
+    const prev = st.anchors[mc.id];
+    if (hasBase && prev) {
+      if (mc.ce != null && prev.ce != null) {
+        if (mc.ce < prev.ce) emit('reset', 'mc', mc.id, (mc.name || mc.id) + ' CE 计数重置', prev.ce, mc.ce);
+        else if (mc.ce > prev.ce) emit('ce', 'mc', mc.id, (mc.name || mc.id) + ' CE', prev.ce, mc.ce);
+      }
+      if (mc.ue != null && prev.ue != null) {
+        if (mc.ue < prev.ue) emit('reset', 'mc', mc.id, (mc.name || mc.id) + ' UE 计数重置', prev.ue, mc.ue);
+        else if (mc.ue > prev.ue) emit('ue', 'mc', mc.id, (mc.name || mc.id) + ' UE', prev.ue, mc.ue);
+      }
+    }
+    for (const d of mc.dimms) {
+      const dk = mc.id + '/' + d.id;
+      next[dk] = { ce: d.ce, ue: d.ue };
+      const dp = st.anchors[dk];
+      if (!hasBase || !dp) continue;
+      const lbl = (d.label || dk);
+      if (d.ce != null && dp.ce != null) {
+        if (d.ce < dp.ce) emit('reset', 'dimm', dk, lbl + ' CE 计数重置', dp.ce, d.ce);
+        else if (d.ce > dp.ce) emit('ce', 'dimm', dk, lbl + ' CE', dp.ce, d.ce);
+      }
+      if (d.ue != null && dp.ue != null) {
+        if (d.ue < dp.ue) emit('reset', 'dimm', dk, lbl + ' UE 计数重置', dp.ue, d.ue);
+        else if (d.ue > dp.ue) emit('ue', 'dimm', dk, lbl + ' UE', dp.ue, d.ue);
+      }
+    }
+  }
+  st.anchors = next;
+  memEccSaveState();
+}
+async function memEccPoll() {
+  if (__memBusy) return;
+  __memBusy = true;
+  const now = Date.now();
+  try {
+    const cfg = memEccCfg();
+    if (!cfg.enabled) { __mem.pollError = '采样已在配置中关闭'; return; }
+    const edac = memEccReadEDAC(now);
+    __mem.edac = edac;
+    __mem.pollError = edac.supported ? null : edac.reason;
+    if (edac.supported) {
+      try { memEccApplyEdac(edac, now); }
+      catch (e) { console.warn('[mem-ecc] 事件判定异常（忽略本拍）：' + String((e && e.message) || e)); }
+    }
+    const mce = await memEccReadMCE(now);
+    __mem.mce = mce;
+    __mem.mceError = mce.available ? null : mce.reason;
+    __memLastPollAt = now;
+  } catch (e) {
+    __mem.pollError = String((e && e.message) || e);
+    console.warn('[mem-ecc] 采样异常（忽略本拍）：' + __mem.pollError);
+  } finally {
+    __memBusy = false;
+  }
+}
+
+// ---- 状态与健康判定 ----
+function memEccSum(mcs, field) {
+  let n = null;
+  for (const mc of mcs || []) { if (mc[field] == null) continue; n = (n == null ? 0 : n) + mc[field]; }
+  return n;
+}
+function memEccHealth(edac, mce) {
+  if (!edac || !edac.supported) return { status: 'unknown', label: '不具备内存 ECC 监控能力' };
+  const ue = memEccSum(edac.mcs, 'ue');
+  const ce = memEccSum(edac.mcs, 'ce');
+  const histUe = (mce && mce.available) ? mce.ue : null;
+  const recent = (mce && mce.available) ? mce.last24h : null;
+  // 判定口径：UE（不可纠正）无论何时出现都是 error；CE 只看「本开机」与「近 24h 是否有新增」——
+  // 历史上的旧 CE 不翻黄（否则一次历史事件会让页面永久告警，反而钝化对真故障的敏感度），
+  // 其绝对数字仍在摘要「历史 N 条」里如实展示，不隐藏。
+  if ((ue != null && ue > 0) || (histUe != null && histUe > 0)) return { status: 'error', label: '检测到不可纠正错误（UE）' };
+  if ((ce != null && ce > 0) || (recent != null && recent > 0)) return { status: 'warn', label: '近期出现可纠正错误（CE·硬件已纠正）' };
+  return { status: 'ok', label: '正常' };
+}
+function memEccStatus(limit) {
+  const cfg = memEccCfg();
+  const edac = __mem.edac;
+  const mce = __mem.mce;
+  const health = memEccHealth(edac, mce);
+  const mcs = (edac && edac.mcs) || [];
+  const dimmCount = mcs.reduce((s, mc) => s + (mc.dimms || []).length, 0);
+  const sizeMb = memEccSum(mcs, 'size_mb');
+  const edacModes = Array.from(new Set(mcs.flatMap((mc) => (mc.dimms || []).map((d) => d.edac_mode).filter(Boolean))));
+  const devTypes = Array.from(new Set(mcs.flatMap((mc) => (mc.dimms || []).map((d) => d.dev_type).filter(Boolean))));
+  const sessionCe = memEccSum(mcs, 'ce');
+  const sessionUe = memEccSum(mcs, 'ue');
+  return {
+    ok: true,
+    config: { enabled: cfg.enabled, pollSec: cfg.pollSec, maxRecords: cfg.maxRecords },
+    platform: {
+      edac_supported: !!(edac && edac.supported),
+      edac_reason: (edac && edac.reason) || null,
+      mc_count: mcs.length,
+      dimm_count: dimmCount,
+      size_mb: sizeMb,
+      edac_modes: edacModes,
+      dev_types: devTypes,
+      rasdaemon_available: !!(mce && mce.available),
+      rasdaemon_reason: (mce && mce.reason) || null,
+      mce_db: MEMECC_MCE_DB,
+    },
+    edac: edac ? {
+      supported: edac.supported, reason: edac.reason, at: edac.at,
+      mcs: mcs.map((mc) => ({
+        id: mc.id, name: mc.name, size_mb: mc.size_mb,
+        ce: mc.ce, ue: mc.ue, ce_noinfo: mc.ce_noinfo, ue_noinfo: mc.ue_noinfo,
+        since_reset_s: mc.since_reset_s,
+        dimms: (mc.dimms || []).map((d) => ({ id: d.id, label: d.label, size_mb: d.size_mb, ce: d.ce, ue: d.ue, edac_mode: d.edac_mode, dev_type: d.dev_type })),
+      })),
+    } : null,
+    mce: mce || null,
+    summary: {
+      status: health.status, status_label: health.label,
+      session_ce: sessionCe, session_ue: sessionUe,
+      history_total: (mce && mce.available) ? mce.total : null,
+      history_ce: (mce && mce.available) ? mce.ce : null,
+      history_ue: (mce && mce.available) ? mce.ue : null,
+      history_last: (mce && mce.available) ? mce.last : null,
+      history_last24h: (mce && mce.available) ? mce.last24h : null,
+      dimm_count: dimmCount, mc_count: mcs.length, size_mb: sizeMb,
+      edac_modes: edacModes, dev_types: devTypes,
+      events: __mem.events.length,
+      last_event_ts: __mem.events.length ? __mem.events[__mem.events.length - 1].ts : null,
+      poll_age_s: __memLastPollAt ? Math.round((Date.now() - __memLastPollAt) / 1000) : null,
+    },
+    events: __mem.events.slice(-Math.max(1, Math.min(1000, limit || 200)))
+      .map((e, i) => [e, i]).sort((a, b) => ((b[0].ts || 0) - (a[0].ts || 0)) || (b[1] - a[1])).map((x) => x[0]),
+    error: (edac && edac.supported) ? null : ((edac && edac.reason) || (cfg.enabled ? '尚未完成首次采样' : '采样已关闭')),
+    refreshed_at: edac ? edac.at : null,
+  };
+}
+function memEccRebase() {
+  const st = memEccState();
+  st.anchors = {};
+  memEccSaveState();
+}
+async function memEccHandle(req, res, urlObj) {
+  const reply = (code, obj) => { res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8' }); res.end(JSON.stringify(obj)); };
+  const sub = urlObj.pathname.slice('/v1/internal/mem-ecc'.length);
+  if (req.method === 'POST' && sub === '/cmd') {
+    const body = await cpuCtlReadBody(req);
+    if (!body) return reply(400, { ok: false, msg: '请求体不是合法 JSON' });
+    const act = String(body.action || '');
+    if (act === 'clear') {
+      __mem.events = []; __mem.appends = 0; __mem.keys = {};
+      try { fs.writeFileSync(MEMECC_EVENTS_PATH, ''); } catch (e) {}
+      console.log('[mem-ecc] 报错记录已清空（观测基线保留）');
+      return reply(200, Object.assign({ action: act, ok: true, msg: '报错记录已清空（观测基线保留）' }, memEccStatus(1)));
+    }
+    if (act === 'rebase') {
+      memEccRebase();
+      console.log('[mem-ecc] 观测基线已清空，下一次采样重新锚定');
+      return reply(200, Object.assign({ action: act, ok: true, msg: '观测基线已重置（硬件计数不受影响）' }, memEccStatus(1)));
+    }
+    if (act === 'rescan') {
+      await memEccPoll();
+      return reply(200, Object.assign({ action: act, ok: true, msg: '已重新采样' }, memEccStatus(1)));
+    }
+    if (act === 'save') {
+      const patch = {};
+      if (body.enabled != null) patch.enabled = !!body.enabled;
+      if (body.pollSec != null) { const v = parseInt(body.pollSec, 10); if (!(v >= 5 && v <= 3600)) return reply(400, { ok: false, msg: 'pollSec 需在 5~3600 之间（秒）' }); patch.pollSec = v; }
+      if (body.maxRecords != null) { const v = parseInt(body.maxRecords, 10); if (!(v >= 50 && v <= 20000)) return reply(400, { ok: false, msg: 'maxRecords 需在 50~20000 之间' }); patch.maxRecords = v; }
+      memEccSaveCfg(patch);
+      while (__mem.events.length > memEccCfg().maxRecords) __mem.events.shift();
+      console.log('[mem-ecc] 配置已更新：' + JSON.stringify(memEccCfg()).replace(/"mtime":-?\d+,/, ''));
+      return reply(200, Object.assign({ action: act, ok: true, msg: '设置已保存并即时生效' }, memEccStatus(1)));
+    }
+    return reply(400, { ok: false, msg: 'action 必须是 save | clear | rebase | rescan' });
+  }
+  if (req.method !== 'GET') return reply(405, { ok: false, error: '仅支持 GET / POST .../cmd' });
+  let st;
+  try { st = memEccStatus(parseInt(urlObj.searchParams.get('limit'), 10) || 200); }
+  catch (e) { return reply(500, { ok: false, error: String((e && e.message) || e) }); }
+  return reply(200, st);
+}
+memEccLoadExisting();
+memEccCfg();
+if (!global.__memEccTimer) {
+  global.__memEccTimer = setInterval(() => {
+    try {
+      const cfg = memEccCfg();
+      if (!cfg.enabled) return;
+      if (Date.now() - __memLastPollAt < cfg.pollSec * 1000) return;
+      memEccPoll();
+    } catch (e) { console.warn('[mem-ecc] 周期任务异常（忽略本拍）：' + String((e && e.message) || e)); }
+  }, MEMECC_TICK_MS);
+  if (global.__memEccTimer.unref) global.__memEccTimer.unref();
+  // 启动延迟 4s：让主采样链先完成冷启动（本项目一贯做法，避免开机瞬间多路 IO 叠加）
+  setTimeout(() => { memEccPoll(); }, 4000);
+}
+// ==== [mem-ecc-1205] END module ====
+
+
 // ====== [client-ips 1027] 调用方 IP 统计与归属地 ======
 // 需求：显示「当前有哪些 IP 在调用模型 API」（IP + 归属地 + 调用数 + 最近活跃时间）。
 // 数据源（两路合并）：
@@ -17604,6 +18011,13 @@ const server = http.createServer(async (req, res) => {
   // === GPU ECC 状态与报错 API（[gpu-ecc-1108]：GET 状态+记录 / POST cmd {action:save|clear|rebase|rescan}）===
   if (pathname === '/v1/internal/gpu-ecc' || pathname.startsWith('/v1/internal/gpu-ecc/')) {
     return Promise.resolve(eccHandle(req, res, urlObj)).catch((e) => {
+      try { res.writeHead(500, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ ok: false, error: String((e && e.message) || e) })); } catch (e2) {}
+    });
+  }
+
+  // === 内存 ECC 报错监控 API（[mem-ecc-1205]：GET 状态+记录 / POST cmd {action:save|clear|rebase|rescan}）===
+  if (pathname === '/v1/internal/mem-ecc' || pathname.startsWith('/v1/internal/mem-ecc/')) {
+    return Promise.resolve(memEccHandle(req, res, urlObj)).catch((e) => {
       try { res.writeHead(500, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ ok: false, error: String((e && e.message) || e) })); } catch (e2) {}
     });
   }

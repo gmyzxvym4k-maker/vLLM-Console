@@ -2457,9 +2457,80 @@ function readSglangTheory(port) {
   } catch (err) { return null; }
 }
 
+// [qwen4-sglang-1205] /metrics 404 负缓存（fetchMetricsCached 同款口径，供两处裸采样器共用）：
+// 引擎未启用指标端点（SGLang 未带 --enable-metrics）时，1Hz 采样只会刷屏引擎日志空耗往返。
+const __metrics404 = new Map(); // port -> untilTs
+function metrics404Blocked(port) { const t = __metrics404.get(port); return !!(t && Date.now() < t); }
+function metrics404Mark(port) { __metrics404.set(port, Date.now() + 30000); }
+function metrics404Clear(port) { __metrics404.delete(port); }
+
+// PD 动态图逐秒桶推送（真指标管线与 docker-logs 合成口径共用；语义与 [gpu-tokcurve-1116] 一致：
+// lastSecond 新鲜度 ≤3s 才计入，同秒桶累加，保留 2h=7200 点）。
+function pdSeriesBucketPush(tk, now) {
+  if (!tk.lastSecond || (now - (tk.lastSecond.at || 0)) > 3000) return;
+  if (!global.__pdSeries) global.__pdSeries = { points: [] };
+  const S = global.__pdSeries;
+  const bucket = Math.floor(now / 1000);
+  let cur = S.points.length ? S.points[S.points.length - 1] : null;
+  if (!cur || cur.t !== bucket) {
+    cur = { t: bucket, prefill: 0, gen: 0 };
+    S.points.push(cur);
+    if (S.points.length > 7200) S.points.splice(0, S.points.length - 7200);
+  }
+  cur.prefill += tk.lastSecond.uncachedTokens || 0;
+  cur.gen += tk.lastSecond.tokens || 0;
+}
+
+// [qwen4-sglang-1205] docker-logs 合成口径喂 ticker：404 退避期 samplePortMetrics 不打上游，
+// 但 lastSecond/PD 桶/排队卡瞬时速度不能跟着失明——用最近一次合成 map（sglangDockerSynth
+// 每拍写 global.__sglSynthLast[port]）按与真管线相同的 500ms 节流/桶语义喂数。
+// 口径注记：generation_tokens_total 合成口径无源（恒 0），tokens 用引擎自报速率 gauge
+// gen_throughput × 窗口时长折算（实时速率真值，非计数差分）；prompt/uncached 走计数器差分。
+function sglDockerTickerFeed(port, m) {
+  const tk = getTicker(port);
+  const now = Date.now();
+  try {
+    const total = Math.round(counterTotal(m, 'sglang:generation_tokens_total')); // 恒 0（无源）
+    const promptTotal = Math.round(counterTotal(m, 'sglang:prompt_tokens_total'));
+    const uncachedTotal = Math.round(counterByLabel(m, 'sglang:prefill_effective_tokens_total', 'mode', 'input'));
+    const genTps = gaugeValuePp(m, 'sglang:gen_throughput');
+    const running = Math.round(gaugeValuePp(m, 'sglang:num_running_reqs'));
+    if (tk.lastTotal !== null && now - tk.lastTime >= 500) {
+      const dt = (now - tk.lastTime) / 1000;
+      const promptDelta = promptTotal - (tk.lastPromptTotal || promptTotal);
+      const uncachedDelta = uncachedTotal - (tk.lastUncachedTotal || uncachedTotal);
+      tk.lastSecond = {
+        tokens: Math.max(0, Math.round(genTps * dt)), // gauge tok/s × 窗口 = 本窗口生成 token 数
+        speed: parseFloat(Math.max(0, genTps).toFixed(1)),
+        promptTokens: Math.max(0, promptDelta),
+        promptSpeed: dt > 0 ? parseFloat(Math.max(0, promptDelta / dt).toFixed(1)) : 0,
+        uncachedTokens: Math.max(0, uncachedDelta),
+        uncachedPPS: dt > 0 ? parseFloat(Math.max(0, uncachedDelta / dt).toFixed(1)) : 0,
+        running: running,
+        at: now,
+      };
+    } else if (tk.lastTotal === null) {
+      tk.lastSecond = { tokens: 0, speed: 0, promptTokens: 0, promptSpeed: 0, uncachedTokens: 0, uncachedPPS: 0, running: running, at: now };
+    }
+    tk.lastTotal = total;
+    tk.lastPromptTotal = promptTotal;
+    tk.lastUncachedTotal = uncachedTotal;
+    tk.lastTime = now;
+    pdSeriesBucketPush(tk, now);
+  } catch (e) { /* 喂数失败不拖垮采样循环 */ }
+}
+
 // 采样指定端口的 /metrics 并更新对应 ticker（主/从端口共用）
 function samplePortMetrics(port) {
   const tk = getTicker(port);
+  if (metrics404Blocked(port)) {
+    // [qwen4-sglang-1205] 404 退避期内不打上游；若 docker-logs 合成口径缓存新鲜（≤5s，
+    // stats 主链/追踪环持续驱动 sglangDockerSynth 刷新）则用它喂 ticker，PD 图与瞬时速度不断线。
+    const sy = global.__sglSynthLast && global.__sglSynthLast.get(port);
+    try { sglangDockerSchedulePoll(port); } catch (e) {} // 无仪表盘轮询时也保持日志 tail 续命
+    if (sy && Date.now() - sy.at <= 5000) sglDockerTickerFeed(port, sy.map);
+    return;
+  }
   // [hw-move 1005] busy 滞留防御：底层请求既不 resolve 也不 reject（半开连接等罕见态）
   // 会让 busy 永真、该端口 ticker 从此停摆——连带端口自愈的错误回调永不触发。
   // 超过 15s 未见结算即强制放行下一轮（正常一轮 <3s）。
@@ -2469,11 +2540,18 @@ function samplePortMetrics(port) {
   }
   tk.busy = true; tk.busySince = Date.now();
   const req = http.get(`http://${config.vllmHost}:${port}/metrics`, (proxyRes) => {
+    // [qwen4-sglang-1205] 404 → 记负缓存并立即结算（busy 标志必须释放，否则 15s 强放行走一路）
+    if (proxyRes.statusCode === 404) {
+      metrics404Mark(port); tk.busy = false;
+      try { proxyRes.destroy(); } catch (e) {}
+      return;
+    }
     let data = '';
     proxyRes.on('data', c => data += c);
     proxyRes.on('error', () => { tk.busy = false; });
     proxyRes.on('end', () => {
       tk.busy = false;
+      metrics404Clear(port); // [qwen4-sglang-1205] 恢复 200 即清退避
       // v2 每请求速度采样：复用本次 /metrics 响应（零额外请求），每秒维护
       try { const _sp = reqOutSamplerFor(port); _sp.lastTickerFeedAt = Date.now(); processReqOutSample(port, data, Date.now()); } catch (e) {}
       try {
@@ -2621,19 +2699,9 @@ function samplePortMetrics(port) {
         // 不换 lastSecond，却仍把**上一帧**的 tokens 再累加一遍 → 该秒桶双计（吞吐虚高一倍）；
         // 回调拖慢时 lastSecond.at 更旧，是同一个坑。按新鲜度 ≤3s 才计入即可：陈旧帧跳过 =
         // 这一秒不建桶 → 前端按时间缺口断线留白（留白 = 没采到，不是 0）。
-        if (tk.lastSecond && (now - (tk.lastSecond.at || 0)) <= 3000) {
-          if (!global.__pdSeries) global.__pdSeries = { points: [] };
-          const S = global.__pdSeries;
-          const bucket = Math.floor(now / 1000);
-          let cur = S.points.length ? S.points[S.points.length - 1] : null;
-          if (!cur || cur.t !== bucket) {
-            cur = { t: bucket, prefill: 0, gen: 0 };
-            S.points.push(cur);
-            if (S.points.length > 7200) S.points.splice(0, S.points.length - 7200);
-          }
-          cur.prefill += tk.lastSecond.uncachedTokens || 0;
-          cur.gen += tk.lastSecond.tokens || 0;
-        }
+        // [qwen4-sglang-1205] 逻辑原样抽成 pdSeriesBucketPush（docker-logs 合成口径共用同一函数，
+        // 防两份桶语义漂移）。
+        pdSeriesBucketPush(tk, now);
       } catch (e) { /* ignore malformed metrics */ }
     });
   });
@@ -3128,12 +3196,19 @@ function processReqOutSample(port, data, now) {
 function sampleReqOutGauges(port) {
   const sp = reqOutSamplerFor(port);
   if (sp.busy) return;
+  if (metrics404Blocked(port)) return; // [qwen4-sglang-1205] 404 退避期内不打上游
   const now = Date.now();
   if (now - (sp.lastTickerFeedAt || 0) < 2500) return;
   sp.busy = true;
   const req = http.get(`http://${config.vllmHost}:${port}/metrics`, (proxyRes) => {
     let data = '';
     let aborted = false;
+    // [qwen4-sglang-1205] 404 → 记负缓存并结算
+    if (proxyRes.statusCode === 404) {
+      metrics404Mark(port); sp.busy = false;
+      try { proxyRes.destroy(); } catch (e) {}
+      return;
+    }
     proxyRes.on('data', (c) => {
       data += c;
       if (data.length > 16 * 1024 * 1024) { aborted = true; try { proxyRes.destroy(); } catch (e) {} }
@@ -4557,10 +4632,14 @@ function sglDockerExec(args, ms) {
     const timer = setTimeout(() => { try { if (proc) proc.kill('SIGKILL'); } catch (e) {} done(null); }, ms);
     try {
       proc = require('child_process').execFile('docker', args, { timeout: ms, maxBuffer: 32 * 1024 * 1024 }, (err, stdout, stderr) => {
+        // [qwen4-sglang-1205 修正] docker logs 把容器 stdout/stderr 分流到命令的两个流：
+        // SGLang 调度器日志（Decode/Prefill batch、server_args、KV 分配）走容器 stderr，
+        // uvicorn 访问日志走 stdout——两流必须都收（首版只在 stdout 为空时才并 stderr，
+        // 实际两流都有内容 → 调度器日志整段被丢，计数器全零而访问日志计数正常）。
         const out = String(stdout || '');
         const errOut = String(stderr || '');
-        // docker logs 正常内容全在 stdout；err 且无 stdout 才算失败
-        done(err && !out ? null : out + (errOut && !out ? errOut : ''));
+        const merged = out + (errOut ? (out ? '\n' : '') + errOut : '');
+        done(err && !merged ? null : merged);
       });
     } catch (e) { done(null); }
   });
@@ -4718,6 +4797,10 @@ async function sglangDockerSynth(port) {
     const span = (last.t - first.t) / 1000;
     if (span >= 0.5) meta.ppSpeed3s = Math.max(0, (last.pp - first.pp) / span);
   }
+  // [qwen4-sglang-1205] 最近一次合成 map 缓存：samplePortMetrics 的 404 退避分支用它喂
+  // ticker（lastSecond/PD 桶），>5s 视为过期（消费侧判）。
+  global.__sglSynthLast = global.__sglSynthLast || new Map();
+  global.__sglSynthLast.set(port, { at: Date.now(), map: m });
   return { map: m, meta };
 }
 
@@ -16470,9 +16553,14 @@ const server = http.createServer(async (req, res) => {
               if (sg.port == null) sg.port = config.vllmPort;
             }
             // 引擎实测总生成吞吐（3s 窗口，gen_throughput gauge 平均，与 tg TPS 同源）
-            const genSpeed1s = buildSglangGenSpeed1s(m);
+            // [qwen4-sglang-1205] 主实例速度史按端口持久化：此前每轮新建 hist → 恒 undefined →
+            // 并发卡实例行 gen_speed_1s 恒 0（从实例路径 fetchSglangInstanceConcurrency 一直有持久化，主路径漏了）
+            const _mh = (global.__sglMainSpeedHist = global.__sglMainSpeedHist || new Map());
+            let _mhist = _mh.get(config.vllmPort);
+            if (!_mhist) { _mhist = { gen: [], pp: [] }; _mh.set(config.vllmPort, _mhist); }
+            const genSpeed1s = buildSglangGenSpeed1s(m, _mhist.gen);
             // 引擎实测预填充吞吐（3s 窗口，prefill_effective_tokens_total{mode=input} 差值）
-            const prefillSpeed3s = buildSglangPrefillSpeed3s(m);
+            const prefillSpeed3s = buildSglangPrefillSpeed3s(m, _mhist.pp);
             // 引擎预填充累计（mode=input），用于单请求预填充进度（首次观察差值）
             const ppTotalNow = Math.round(counterByLabel(m, 'sglang:prefill_effective_tokens_total', 'mode', 'input'));
             // 并发请求明细：与 vLLM 对齐，用进行中的 live 流构建每请求行（无 live 数据时回落聚合显示）

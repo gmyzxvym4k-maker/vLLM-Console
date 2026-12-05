@@ -21,6 +21,7 @@ let dockerCalls = [];
 function mkCtx() {
   const ctx = {
     console, Date, Math, JSON, Map, Set, Array, Object, String, Number, isFinite, setTimeout, clearTimeout,
+    path, __dirname: require('fs').mkdtempSync('/tmp/cip-test-'), Buffer, process, // [qwen4-sglang-1205] 顺手修既有破损：12-01 网关补丁在切片区内引入 path.join(__dirname,...)，沙箱缺这两个全局；__dirname 指临时目录防测试写仓库
     spawn: (file, args) => {
       dockerCalls.push([file, ...args]);
       const since = Date.parse(args[args.indexOf('--since') + 1]);

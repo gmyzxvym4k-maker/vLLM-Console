@@ -274,11 +274,18 @@ function httpJson(port, pathname, headers, ms) {
   });
 }
 
-async function engineVersionFor(port, headers) {
+async function engineVersionFor(port, headers, rt) {
   const k = String(port);
   const now = Date.now();
   const hit = _versions.get(k);
   if (hit && now - hit.at < VERSION_TTL_MS) return hit;
+  // [qwen4-sglang-1205] SGLang 无 /version 端点、/metrics 未启用时同样 404 → 不做无谓探测，
+  // 如实返回 null + 口径说明（editable 安装版本号恒 0.0.0.dev0 无意义，构建号见镜像/部署记录）。
+  if (rt === 'sglang') {
+    const sgOut = { at: now, version: null, src: 'sglang: 无 /version 端点（版本见容器镜像/构建记录）' };
+    _versions.set(k, sgOut);
+    return sgOut;
+  }
   let version = null, src = null;
   const j = await httpJson(port, '/version', headers, 2000);
   if (j && j.version) { version = String(j.version); src = '/version'; }
@@ -480,12 +487,27 @@ async function describeInstance(it) {
   try {
     const raw = fs.readFileSync('/proc/' + pid + '/cmdline', 'utf8');
     argv = raw.split('\0').filter(Boolean);
+    // [tpfix-1202] cmdline 等号形式（--tensor-parallel-size=4）拆成空格形式，
+    // 否则 parseServerParams 只认空格形式，TP/PP 显示回落默认值（1/null）。
+    argv = argv.flatMap(a => { if (a.length > 2 && a.startsWith('--') && a.includes('=')) { const i = a.indexOf('='); return [a.slice(0, i), a.slice(i + 1)]; } return [a]; });
   } catch (e) { problems.push('cmdline 不可读'); }
+  // [qwen4-sglang-1205] 运行时判定：SGLang 容器化实例 cmdline 含 sglang.launch_server。
+  // 此前写死 'vllm'——Qwen4/SGLang 的模型卡 runtime、参数解析（--tp-size/--context-length
+  // 等 sglang 形态）与版本探测全部走错 vLLM 路径。
+  let rt = 'vllm';
+  try { if (argv.some(a => a.includes('sglang.launch_server'))) rt = 'sglang'; } catch (e) {}
   let params = null;
-  try { params = (_ctx && _ctx.parseServerParams) ? _ctx.parseServerParams(argv, 'vllm', port) : null; } catch (e) { problems.push('参数解析失败'); }
+  try { params = (_ctx && _ctx.parseServerParams) ? _ctx.parseServerParams(argv, rt, port) : null; } catch (e) { problems.push('参数解析失败'); }
 
   // 模型路径：container → host
-  const rawPath = it.modelPath || null;
+  let rawPath = it.modelPath || null;
+  if (!rawPath && rt === 'sglang') {
+    // SGLang 真实模型路径在 cmdline --model-path（/v1/models 的 root 字段是 served 名非路径）；
+    // 容器内 /data/... 由下方 mapContainerPath 按 docker mounts 映射回宿主。
+    const j = argv.indexOf('--model-path');
+    if (j >= 0 && argv[j + 1]) rawPath = argv[j + 1];
+    else { const k = argv.indexOf('--model'); if (k >= 0 && argv[k + 1]) rawPath = argv[k + 1]; }
+  }
   let hostPath = null;
   if (rawPath) {
     if (rawPath.charAt(0) === '/') {
@@ -510,7 +532,10 @@ async function describeInstance(it) {
   // 引擎实际生效的模型记录（带鉴权；401 → 触发 key 重新发现）
   const rec = await engineModelRecord(port, headers);
   if (!rec && !Object.keys(headers).length) { try { await ensureKeyFor(port, pid); } catch (e) {} }
-  const version = await engineVersionFor(port, headers);
+  const version = await engineVersionFor(port, headers, rt); // [qwen4-sglang-1205]
+  // [qwen4-sglang-1205] SGLang 未显式 --pp-size 时 pp 缺省 1（真默认值，非编造）
+  let ppSize = params ? num(params.pipeline_parallel_size) : null;
+  if (ppSize == null && rt === 'sglang') ppSize = 1;
 
   const startedAt = processStartedAt(pid);
   let containerStartedAt = null;
@@ -520,7 +545,7 @@ async function describeInstance(it) {
     port: port,
     pid: pid || null,
     servedName: cleanText(it.servedName) || (rec && rec.id) || null,
-    runtime: 'vllm',
+    runtime: rt, // [qwen4-sglang-1205] 原写死 'vllm'
     running: true,
     engineVersion: version ? version.version : null,
     engineVersionSrc: version ? version.src : null,
@@ -531,7 +556,7 @@ async function describeInstance(it) {
     } : null,
     gpus: Array.isArray(it.gpus) ? it.gpus.slice() : null,
     tensorParallelSize: params ? num(params.tensor_parallel_size) : null,
-    pipelineParallelSize: params ? num(params.pipeline_parallel_size) : null,
+    pipelineParallelSize: ppSize, // [qwen4-sglang-1205]
     worldSize: num(it.worldSize),
     modelPath: hostPath,
     modelPathRaw: rawPath,

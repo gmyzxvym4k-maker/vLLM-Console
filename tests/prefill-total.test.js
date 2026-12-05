@@ -32,7 +32,7 @@ for (const n of ast.body) {
 const wantConsts = ['LIVE_STREAM_PATH', 'LS_STALE_DONE_S', 'LS_SID_KEEP', 'LS_WIN_KEEP', 'LS_SAMPLE_GAP',
   'LIVE_DONE_KEEP_MS', 'GQ_MAX_QUEUED', 'config',
   '__taskForward', '__taskCrid', '__clientReqRid', '__livePrefill', '__ridTaskId', '__ridPortMap',
-  '__sglLogState', '__sglTraceState'];
+  '__sglLogState', '__sglTraceState', '__metrics404']; // [qwen4-sglang-1205] 新增全局 const（404 负缓存），切片函数引用它
 
 const g = {
   __reqTrackers: new Map(), __liveStreams: { seq: 1, map: new Map() }, __taskCrid: new Map(),

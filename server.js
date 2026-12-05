@@ -5540,15 +5540,29 @@ function getVllmLogSource() {
       return { file: picks[0].file, tty: false, pid: picks[0].pid, port: picks[0].port };
     }
   } catch (e) { /* ignore */ }
-  // ①½ docker 容器化 vLLM（09-19）：容器 json 日志属 root 不可直读，
+  // ①½ docker 容器化实例（09-19 vLLM；12-05 扩展覆盖 qwen4-sglang 等 SGLang 容器）：
+  //     容器 json 日志属 root 不可直读，
   //     返回 cid 交给 handler 用 docker logs（ll 可经 daemon 读取）拉取。
-  for (const c of procs.vllm) {
-    const cid = dockerCidForPid(c.pid);
-    if (cid) {
-      const pm = cmdNorm(c.cmd).match(/--port\s+(\d+)/);
-      return { docker: cid, tty: false, pid: c.pid, port: pm ? parseInt(pm[1]) : null, file: 'docker:' + cid };
+  //     旧版只扫 procs.vllm：容器化 SGLang 进程被归入 procs.sglang，
+  //     进不了本分支，落到 ⑤ 兜底陈年 vllm.log（日志面板显示无关旧日志）。
+  try {
+    const dcands = [];
+    for (const arr of [procs.vllm, procs.sglang]) {
+      for (const c of (arr || [])) {
+        const cid = dockerCidForPid(c.pid);
+        if (!cid) continue;
+        const pm = cmdNorm(c.cmd).match(/--port\s+(\d+)/);
+        dcands.push({ cid, pid: c.pid, port: pm ? parseInt(pm[1]) : null });
+      }
     }
-  }
+    if (dcands.length) {
+      // 多容器并存时主端口（config.vllmPort）优先，其次 pid 小者
+      const mainPort1 = (typeof config !== 'undefined' && config && config.vllmPort) ? String(config.vllmPort) : '';
+      dcands.sort((a, b) => ((String(b.port) === mainPort1) - (String(a.port) === mainPort1)) || (a.pid - b.pid));
+      const d0 = dcands[0];
+      return { docker: d0.cid, tty: false, pid: d0.pid, port: d0.port, file: 'docker:' + d0.cid };
+    }
+  } catch (e) { /* ignore */ }
   // ②③ 普通 vLLM：读 stdout fd 目标（控制台启动=./vllm.log，脚本启动=各自日志）
   const mainPort = (typeof config !== 'undefined' && config && config.vllmPort) ? String(config.vllmPort) : '';
   const isMain = (c) => mainPort && new RegExp('--port\\s+' + mainPort + '(\\s|$)').test(c.cmd);

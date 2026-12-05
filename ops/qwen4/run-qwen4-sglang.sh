@@ -1,11 +1,9 @@
 #!/bin/bash
-# Qwen4-35B-A3B-FP8 · SGLang (SM80 补丁版) 启动脚本
-# 依据：sglang-sm80-patches-only.tar.gz 附带的 start-qwen4-35b-a3b-fp8.sh，路径适配到本机
-# 2026-12-05 投机解码 DFlash2×8 → 内置 MTP（NEXTN）×5（用户指定）。依据：模型 config.json
-#   text_config.mtp 含 1 层 MTP 预测头，本构建有 Qwen4ExpForCausalLMMTP 模型类；参数按控制台
-#   SGLang MTP 约定（server.js isMtp 块）：topk=1 时 num_draft_tokens = num_steps + 1，
-#   N=5 → steps=4 / tokens=5，草稿模型路径 = 目标模型自身。
-#   回滚 DFlash2：恢复 run-qwen4-sglang.sh.bak-mtp5-* 备份后重跑本脚本即可。
+# Qwen4-35B-A3B-FP8 · SGLang (SM80 补丁版) 启动脚本 — 参数化版（12-05 控制台快启接入）
+# SPEC 三分支：mtp（NEXTN×5，12-05 16:31 档）| dflash（DFLASH 块验证，11-03 bak-mtp5 档）| none
+# 全部参数可环境变量覆盖（控制台 wrapper start-qwen4-sglang.sh 消费 FN_* 后映射传入）：
+#   NAME IMG MODEL DRAFT TOKENMAP PORT API_KEY GPUS CTX MEMFRAC SERVED MAXSEQS SPEC DFLASH_BLOCK
+# 铁律：镜像内置 Entrypoint=[vllm,serve]，必须 --entrypoint "$VENV/bin/python"（丢了即 argparse exit 2，12-05 三次启动全崩实锤）。
 set -euo pipefail
 
 NAME=${NAME:-qwen4-sglang}
@@ -13,17 +11,51 @@ IMG=${IMG:-ghcr.io/canoziia/vllm-sm80:latest}
 VENV=/data/sglang-qwen4-env
 MODEL=${MODEL:-/data/models/Qwen4-35B-A3B-FP8}
 DRAFT=${DRAFT:-/data/models/Qwen4-35B-A3B-Dflash2}
-TOKENMAP=$VENV/qwen4_token_map_148k.pt
+TOKENMAP=${TOKENMAP:-$VENV/qwen4_token_map_148k.pt}
 PORT=${PORT:-8080}
 API_KEY=${API_KEY:-qwen4-3124}
 GPUS=${GPUS:-device=0}
 CTX=${CTX:-1048576}
 MEMFRAC=${MEMFRAC:-0.92}
+SERVED=${SERVED:-Qwen4-35b-a3b}
+MAXSEQS=${MAXSEQS:-4}
+SPEC=${SPEC:-mtp}
+DFLASH_BLOCK=${DFLASH_BLOCK:-8}
 
-echo "[run-qwen4-sglang] $(date -Is) name=$NAME port=$PORT gpus=$GPUS ctx=$CTX memfrac=$MEMFRAC"
+# 投机解码参数（三分支；none = 无投机）
+SPEC_ARGS=()
+case "$SPEC" in
+  mtp)
+    SPEC_ARGS=(--speculative-algorithm NEXTN
+      --speculative-draft-model-path "$MODEL"
+      --speculative-eagle-topk 1
+      --speculative-num-steps 4
+      --speculative-num-draft-tokens 5)
+    ;;
+  dflash)
+    SPEC_ARGS=(--speculative-algorithm DFLASH
+      --speculative-draft-model-path "$DRAFT"
+      --speculative-dflash-block-size "$DFLASH_BLOCK"
+      --speculative-draft-window-size 2048
+      --speculative-draft-kv-cache-dtype bf16
+      --speculative-use-block-verification
+      --speculative-token-map "$TOKENMAP")
+    ;;
+  none)
+    ;;
+  *)
+    echo "[run-qwen4-sglang] 未知 SPEC=$SPEC（mtp|dflash|none），回落 mtp" >&2
+    SPEC_ARGS=(--speculative-algorithm NEXTN
+      --speculative-draft-model-path "$MODEL"
+      --speculative-eagle-topk 1
+      --speculative-num-steps 4
+      --speculative-num-draft-tokens 5)
+    ;;
+esac
+
+echo "[run-qwen4-sglang] $(date -Is) name=$NAME port=$PORT gpus=$GPUS ctx=$CTX memfrac=$MEMFRAC spec=$SPEC(block=$DFLASH_BLOCK) seqs=$MAXSEQS served=$SERVED"
 docker rm -f "$NAME" >/dev/null 2>&1 || true
-# 逐请求指标导出目录（控制台「最近完成请求」SGLang 行的数据源，文件名 sglang-request-metrics-*.log
-# 与控制台 glob 精确匹配；12-05 加，下次重启生效）
+# 逐请求指标导出目录（控制台「最近完成请求」SGLang 行的数据源，文件名与控制台 glob 精确匹配）
 mkdir -p /home/ll/deploy/sglang-request-metrics
 
 docker run -d --name "$NAME" \
@@ -45,10 +77,11 @@ docker run -d --name "$NAME" \
   -e SGLANG_OPT_SPEC_COMPACT_VERIFY_SAMPLING=1 \
   -e SGLANG_OPT_SPEC_VERIFY_FUSION=1 \
   -e SGLANG_OPT_GDN_VERIFY_CONV_CUDA=1 \
+  --entrypoint "$VENV/bin/python" \
   "$IMG" \
-  "$VENV/bin/python" -m sglang.launch_server \
+  -m sglang.launch_server \
   --model-path "$MODEL" \
-  --served-model-name Qwen4-35b-a3b \
+  --served-model-name "$SERVED" \
   --trust-remote-code \
   --tp-size 1 \
   --moe-runner-backend humming \
@@ -60,15 +93,11 @@ docker run -d --name "$NAME" \
   --qsa-indexer-dtype bfloat16 \
   --mamba-ssm-dtype bfloat16 \
   --ple-offload-embedding \
-  --speculative-algorithm NEXTN \
-  --speculative-draft-model-path "$MODEL" \
-  --speculative-eagle-topk 1 \
-  --speculative-num-steps 4 \
-  --speculative-num-draft-tokens 5 \
+  "${SPEC_ARGS[@]}" \
   --reasoning-parser qwen4 \
   --tool-call-parser qwen4 \
-  --max-running-requests 4 \
-  --cuda-graph-max-bs-decode 4 \
+  --max-running-requests "$MAXSEQS" \
+  --cuda-graph-max-bs-decode "$MAXSEQS" \
   --disable-prefill-cuda-graph \
   --mem-fraction-static "$MEMFRAC" \
   --chunked-prefill-size 16384 \

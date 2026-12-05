@@ -1137,6 +1137,30 @@ SCRIPT_MODELS['qwen3.8-flash-next-w4a16'] = {
   // --speculative-config {"method":"dflash","model":"<本路径>","num_speculative_tokens":7}
   dflashDraftModel: '/media/ll/data/models/Qwen3.8-Flash-Next-DFlash2',
 };
+// [qwen4-quickstart-1205] Qwen4-35B-A3B-FP8 · SGLang SM80 补丁容器（GPU0:8080）注册为脚本模型：
+// 快启卡 qwen4 → qsLaunchScript → 本条目 → start wrapper（FN_* 映射容器路径 → docker run -d）。
+// 已知限制：引擎在 docker 容器内，scriptModelInstance 祖先链认领够不到（恒 null）——
+// 「运行中」状态由 scanInferenceProcs 的 sglang 进程扫描兜底（model-manager/仪表盘正常显示 8080）；
+// 启动=替换语义（run 脚本先 docker rm -f 旧容器），无需先手动停止。
+SCRIPT_MODELS['qwen4-sglang'] = {
+  dirNames: ['Qwen4-35B-A3B-FP8'],
+  modelPath: '/media/ll/data/models/Qwen4-35B-A3B-FP8',
+  script: '/home/ll/deploy/qwen4-sglang/start-qwen4-sglang.sh',
+  stopScript: '/home/ll/deploy/qwen4-sglang/stop-qwen4-sglang.sh',
+  port: 8080,
+  served: 'Qwen4-35b-a3b',
+  log: '/home/ll/deploy/qwen4-sglang/launch.log',
+  dflashDraftModel: '/media/ll/data/models/Qwen4-35B-A3B-Dflash2',
+  note: 'Qwen4-35B-A3B-FP8 · SGLang SM80 补丁容器（GPU0:8080，ctx 1M，DFlash2×8 块验证），冷启动约 6 分钟；12-05 A/B：DFlash2 378 tok/s vs MTP×5 227 tok/s（1.66×）',
+  base: {
+    maxModelLen: 1048576, gpuMemUtil: 0.92, maxNumSeqs: 4, maxBatchedTokens: 16384,
+    blockSize: 64,
+    temperature: 1.0, topP: 0.95, topK: 20, minP: 0.0,
+    presencePenalty: 0.0, repetitionPenalty: 1.0,
+    pp: 1, mtpTokens: 8,
+  },
+};
+
 MODEL_ALIASES['qwen3.8-flash-next-w4a16'] = 'qwen3.8-flash-next';
 MODEL_ALIASES['Qwen3.8-Flash-Next-W4A16-AutoRound'] = 'qwen3.8-flash-next';
 MODEL_ALIASES['Qwen3.8-Flash-Next-Channel-INT8-w8a8'] = 'qwen3.8-flash-next';  // [w8a8-1005]
@@ -16229,10 +16253,29 @@ const server = http.createServer(async (req, res) => {
   // ll 的 lsof/ss 看不到监听端口，一律按 /proc/<pid>/cmdline 的 --port 匹配认领。
   function qsScriptStatus(preset) {
     const sm = scriptModelForName(preset.modelName) || scriptModelForPort(preset.port);
-    const inst = sm ? scriptModelInstance(sm) : null;
+    let inst = sm ? scriptModelInstance(sm) : null;
+    let engine = 'script';
+    if (!inst) {
+      // [qs-script-container-1205] 容器化脚本模型（如 qwen4-sglang docker 容器）：
+      // scriptModelInstance 的祖先链认领够不到容器内进程（恒 null），但容器里的
+      // sglang/vllm 进程在宿主 pgrep//proc 里可见且 cmdline 带 --port —— 这里按
+      // 端口扫描兜底认领，与 qsCardStatus 的兜底链对齐。不修则 quickstart POST 把
+      // 「容器实例在跑」误判为「没在跑」，行内「■ 停止」会落进启动分支
+      // （run 脚本先 docker rm -f 旧容器再 run 新容器 = 「停止了还在」：旧实例
+      // 确实死了，但新容器立刻回来，行永远显示运行中）。
+      const pPort = preset.port || (sm && sm.port) || 0;
+      if (pPort) {
+        try {
+          const s = listSglangInstances().find(x => x.port === pPort);
+          const v = listVllmInstances(true).find(x => x.port === pPort);
+          if (s) { inst = s; engine = 'sglang'; }
+          else if (v) { inst = v; engine = 'vllm'; }
+        } catch (e) {}
+      }
+    }
     const port = (inst && inst.port) || preset.port;
     return { key: preset.cardKey || 'script', gpu: preset.gpu, port, presets: preset.cardPresets,
-      running: !!inst, pid: inst ? inst.pid : null, engine: 'script',
+      running: !!inst, pid: inst ? inst.pid : null, engine,
       scriptModel: sm ? sm.key : (preset.modelName || null) };
   }
   // 脚本化预设的停止：走注册模型的宿主停止脚本（内部按 --port 匹配后 sudo kill，

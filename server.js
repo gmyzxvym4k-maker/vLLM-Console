@@ -910,7 +910,14 @@ function parseServerParams(cmdline, runtime, port) {
     else if (a === '--radix-cache-backend') { /* 启用前缀缓存（默认有 radix cache）*/ params.enable_prefix_caching = true; }
     else if (a === '--speculative-algorithm') {
       const algo = next();
-      const tokens = (() => { for (let j = i + 1; j < cmdline.length; j++) { if (cmdline[j] === '--speculative-num-draft-tokens') return parseInt(cmdline[j + 1]); } return 0; })();
+      // 草稿宽度三级回落 [spec-sgl-dflash-width 1205]：① 显式 --speculative-num-draft-tokens；
+      // ② DFLASH 类启动命令不显式传该参数，引擎按 --speculative-dflash-block-size 推导
+      // num_draft_tokens（Qwen4-35B-A3B 容器实跑：block 8 → num_draft_tokens 8，
+      // 判据=启动日志 server_args 的 speculative_num_draft_tokens 与 block_size 同值、
+      // verify 图 num_tokens_per_req=block_size）；③ 都无 → 0。
+      const findInt = (name) => { for (let j = 0; j < cmdline.length; j++) { if (cmdline[j] === name) { const v = parseInt(cmdline[j + 1]); if (!isNaN(v)) return v; } } return null; };
+      let tokens = findInt('--speculative-num-draft-tokens');
+      if (tokens == null) tokens = findInt('--speculative-dflash-block-size');
       params.speculative_config = { method: algo, num_speculative_tokens: tokens || 0 };
       // DFlash 探测：算法名或草稿模型路径含 dflash
       if (/dflash/i.test(algo) || cmdline.some((x, j) => j > i && cmdline[j - 1] === '--speculative-draft-model-url' && /dflash/i.test(x))) {
@@ -4467,6 +4474,7 @@ function buildSglangStats(m, ticker) {
     num_running_seqs: running,
     num_queue_seqs: queue,
     running,
+    queued: queue, // [qwen4-sglang-1205] 既有缺口：前端/实例行读 sg.queued（||0 兜底），缺字段致 SGLang 排队数恒显 0
     total_completed_requests: Math.round(cnt('sglang:num_requests_total')),
     total_input_tokens: promptTokens,
     cached_input_tokens: cachedTokens,
@@ -4494,6 +4502,235 @@ function buildSglangStats(m, ticker) {
   return out;
 }
 
+// ====== [qwen4-sglang-1205] SGLang docker 日志合成指标 ======
+// 背景：Qwen4-35B-A3B-FP8（SGLang SM80 补丁版，容器化，:8080）启动未带 --enable-metrics
+// → /metrics 恒 404 → 仪表盘全零。本模块增量 tail 引擎 docker 日志，合成与 parseMetrics
+// 输出同形的 sglang:* 伪指标 map，喂给既有 buildSglangStats 链路（前端消费零改动）；
+// 引擎将来带 --enable-metrics 重启后，真 /metrics 自动接管（仅当上游数据缺 'sglang:'
+// 前缀时才启用合成，两条路永不并存）。
+// 实测日志行形态（2026-12-05 qwen4-sglang，docker logs --timestamps 行首为 RFC3339 UTC，
+// 行内 [YYYY-MM-DD HH:MM:SS] 是容器本地时区——本机容器实测 UTC，不可用作时间轴）：
+//   <RFC3339> [ts PID] Decode batch, #running-req: 1, #full token: 174528, full token usage: 0.16,
+//     mamba num: 4, mamba usage: 0.02, accept len: 2.35, accept rate: 0.19, cuda graph: True,
+//     gen throughput (token/s): 209.34, #queue-req: 0
+//   <RFC3339> [ts PID] Prefill batch, #new-seq: 1, #new-token: 92, #cached-token: 0, full token usage: 0.00,
+//     mamba usage: 0.03, #running-req: 0, #queue-req: 0, #pending-token: 0, cuda graph: False, input throughput (token/s): 1.86
+//   <RFC3339> [ts] max_total_num_tokens=1084544, chunked_prefill_size=16384, ..., context_len=1048576, ...
+//   <RFC3339> [ts PID] KV Cache is allocated. dtype: torch.bfloat16, #tokens: 1084544, K size: 10.34 GB, V size: 10.34 GB
+//   <RFC3339> [ts] server_args={...'page_size': 64, ...}（只取 page_size）
+//   <RFC3339> [ts] INFO: IP:port - "POST /v1/chat/completions HTTP/1.1" 200 OK（完成请求计数）
+// 口径映射（与 sglang metrics_collector.increment_effective_prefill_tokens 语义严格一致，
+// 见 scheduler_components/metrics_reporter.py：effective_input=未命中实算、device_hit=radix 命中）：
+//   mode=input += #new-token；mode=device_hit += #cached-token；
+//   prompt_tokens_total += #new-token + #cached-token；
+//   num_requests_total ← 访问日志 POST /v1/(chat/)completions|/generate 的 200 计数。
+// 诚实缺口（meta.gaps 如实透传，前端以 metrics_src='docker-logs' 标注口径）：
+//   generation_tokens_total 无源（逐请求完成 token 数不落日志）→ 累计输出 tokens / 计费输出 = 0；
+//   直方图族（TTFT/TPOT/E2E）无源 → 均值 0；weight_memory_usage_gb 无源 → 峰值显存仅 KV。
+// 容器判据走 dockerCidForPid（/proc/<pid>/cgroup），--network host 容器同样适用
+// （docker ps --filter publish= 对 host 网络容器不可靠，11-11 crash-watch 同源教训）。
+const __sglDockerLog = new Map(); // port -> state
+
+function sglDockerState(port) {
+  let st = __sglDockerLog.get(port);
+  if (!st) {
+    st = {
+      cid: null, cidAt: 0, lastTs: 0, firstTs: 0, seeded: false, seededFromTs: 0,
+      fps: [], fpsSet: null,
+      decode: null, batch: null,
+      prefill: { input: 0, deviceHit: 0, promptTotal: 0, completed: 0 },
+      kv: { maxTotalTokens: 0, pageSize: 0, kvGb: 0 },
+      ppHist: [], lines: [], lastPollAt: 0, inflight: null, lastErr: null,
+    };
+    st.fpsSet = new Set();
+    __sglDockerLog.set(port, st);
+  }
+  return st;
+}
+
+// 放弃式子进程调用（09-20/10-07 铁律：定时器直接结算、SIGKILL 兜底、永不 reject、必定 settle）
+function sglDockerExec(args, ms) {
+  return new Promise((resolve) => {
+    let settled = false;
+    let proc = null;
+    const done = (v) => { if (!settled) { settled = true; clearTimeout(timer); resolve(v); } };
+    const timer = setTimeout(() => { try { if (proc) proc.kill('SIGKILL'); } catch (e) {} done(null); }, ms);
+    try {
+      proc = require('child_process').execFile('docker', args, { timeout: ms, maxBuffer: 32 * 1024 * 1024 }, (err, stdout, stderr) => {
+        const out = String(stdout || '');
+        const errOut = String(stderr || '');
+        // docker logs 正常内容全在 stdout；err 且无 stdout 才算失败
+        done(err && !out ? null : out + (errOut && !out ? errOut : ''));
+      });
+    } catch (e) { done(null); }
+  });
+}
+
+// 纯解析：把 docker logs 文本 ingest 进 state（可单测；时间轴取 --timestamps 的 RFC3339 前缀）。
+// 去重：--since 回看 3s 重叠窗 + 指纹环（400 条）——同秒多行靠指纹区分，重读不双计。
+function sglDockerIngest(st, text, nowMs) {
+  if (!text) return 0;
+  let n = 0;
+  for (const raw of String(text).split('\n')) {
+    const line = raw.trim();
+    if (!line) continue;
+    const sp = line.indexOf(' ');
+    if (sp <= 0) continue;
+    const tMs = Date.parse(line.substring(0, sp));
+    if (!Number.isFinite(tMs)) continue;
+    const body = line.substring(sp + 1);
+    const fp = tMs + '|' + body.length + '|' + body.substring(0, 96);
+    if (st.fpsSet.has(fp)) continue;
+    st.fpsSet.add(fp); st.fps.push(fp);
+    if (st.fps.length > 400) { const old = st.fps.shift(); st.fpsSet.delete(old); }
+    n++;
+    if (st.lastTs === 0 || tMs < st.firstTs) st.firstTs = tMs;
+    if (tMs > st.lastTs) st.lastTs = tMs;
+    if (body.includes('Decode batch')) {
+      const num = (re) => { const m = body.match(re); return m ? parseFloat(m[1]) : null; };
+      st.decode = {
+        at: tMs,
+        running: num(/#running-req: (\d+)/),
+        queue: num(/#queue-req: (\d+)/),
+        fullToken: num(/#full token: (\d+)/),
+        usage: num(/full token usage: ([\d.]+)/),
+        acceptLen: num(/accept len: ([\d.]+)/),
+        acceptRate: num(/accept rate: ([\d.]+)/),
+        genTps: num(/gen throughput \(token\/s\): ([\d.]+)/),
+      };
+      st.batch = { at: tMs, running: st.decode.running, queue: st.decode.queue };
+    } else if (body.includes('Prefill batch')) {
+      // 行格式两种：新 build "#new-seq: 1, #new-token: 80, #cached-token: 0"；旧 build 中间
+      // 多 "#full-token: 512"——可选组兼容（与 fd 路径 readSglangPrefillLines 同口径）
+      const m = body.match(/#new-seq: (\d+)(?:, #full-token: \d+)?, #new-token: (\d+), #cached-token: (\d+)/);
+      const rm = body.match(/#running-req: (\d+), #queue-req: (\d+)/);
+      const pm = body.match(/#pending-token: (\d+)/);
+      if (m) {
+        const ns = +m[1], nt = +m[2], ct = +m[3];
+        st.prefill.input += nt;
+        st.prefill.deviceHit += ct;
+        st.prefill.promptTotal += nt + ct;
+        st.batch = { at: tMs, running: rm ? +rm[1] : null, queue: rm ? +rm[2] : null };
+        // 逐请求追踪环只留最近 2h（种子可能拉进数天前历史；计数器不受此限）
+        if (tMs >= nowMs - 2 * 3600 * 1000) {
+          st.lines.push({ tMs, newSeq: ns, newToken: nt, cached: ct, pending: pm ? +pm[1] : 0 });
+          if (st.lines.length > 600) st.lines.splice(0, st.lines.length - 600);
+        }
+      }
+    } else if (body.includes('max_total_num_tokens=')) {
+      const m = body.match(/max_total_num_tokens=(\d+)/);
+      if (m) st.kv.maxTotalTokens = Math.max(st.kv.maxTotalTokens, +m[1]);
+    } else if (body.includes('KV Cache is allocated')) {
+      const m = body.match(/#tokens: (\d+).*?K size: ([\d.]+) GB, V size: ([\d.]+) GB/);
+      if (m) {
+        st.kv.maxTotalTokens = Math.max(st.kv.maxTotalTokens, +m[1]);
+        st.kv.kvGb += parseFloat(m[2]) + parseFloat(m[3]); // 混合架构多段分配逐行累加
+      }
+    } else if (body.includes("'page_size':")) {
+      const m = body.match(/'page_size': (\d+)/);
+      if (m && !st.kv.pageSize) st.kv.pageSize = +m[1];
+    } else if (/"POST \/v1\/(?:chat\/)?completions HTTP\/[\d.]+" 200/.test(body) || /"POST \/v1\/generate HTTP\/[\d.]+" 200/.test(body)) {
+      st.prefill.completed++;
+    }
+  }
+  return n;
+}
+
+// 增量拉取 + 合成。返回 { map, meta } 或 null（容器未找到/docker 不可用）。
+// 轮询节流 1.5s + 单飞；首跑从日志尾 30000 行种子（累计计数=引擎启动以来真值，
+// 超长日志被 --tail 截断时 meta.seededFromTs 如实标注起点）。
+async function sglangDockerSynth(port) {
+  const st = sglDockerState(port);
+  const now = Date.now();
+  // ① 容器定位（30s 缓存；cid 变化=容器重建 → 全状态清零重新种子）
+  if (!st.cid || now - st.cidAt > 30000) {
+    st.cidAt = now;
+    let pid = null;
+    try { const inst = listSglangInstances().find(x => x.port === port); pid = inst && inst.pid; } catch (e) {}
+    const cid = pid ? dockerCidForPid(pid) : null;
+    if (cid !== st.cid) {
+      st.cid = cid || null;
+      st.lastTs = 0; st.firstTs = 0; st.seeded = false; st.seededFromTs = 0;
+      st.fps = []; st.fpsSet = new Set();
+      st.decode = null; st.batch = null;
+      st.prefill = { input: 0, deviceHit: 0, promptTotal: 0, completed: 0 };
+      st.kv = { maxTotalTokens: 0, pageSize: 0, kvGb: 0 };
+      st.ppHist = []; st.lines = []; st.lastErr = null;
+    }
+  }
+  if (!st.cid) return null;
+  // ② 增量 tail
+  if (!st.inflight && now - st.lastPollAt >= 1500) {
+    st.lastPollAt = now;
+    const args = ['logs', '--timestamps'];
+    if (st.seeded && st.lastTs > 0) args.push('--since', String(Math.floor((st.lastTs - 3000) / 1000)));
+    args.push('--tail', st.seeded ? '8000' : '30000', st.cid);
+    st.inflight = sglDockerExec(args, 6000).then((text) => {
+      st.inflight = null;
+      if (text == null) { st.lastErr = 'docker logs 失败/超时'; return; }
+      st.lastErr = null;
+      sglDockerIngest(st, text, Date.now());
+      if (!st.seeded) { st.seeded = true; st.seededFromTs = st.firstTs || 0; }
+    }).catch(() => { st.inflight = null; });
+  }
+  if (st.inflight) { try { await st.inflight; } catch (e) {} }
+  // ③ 合成伪指标 map（键形如 parseMetrics 输出：name|JSON(labels)）
+  const t2 = Date.now();
+  const m = {};
+  const meta = {
+    containerId: st.cid,
+    seededFromTs: st.seededFromTs || null,
+    lastLogTs: st.lastTs || null,
+    lastErr: st.lastErr || null,
+    gaps: ['generation_tokens_total（逐请求完成数不落日志）', 'TTFT/TPOT/E2E 直方图族', 'weight_memory_usage_gb'],
+    ppSpeed3s: null,
+    specAcceptLen: null,
+  };
+  const d = st.decode;
+  if (d && t2 - d.at < 20000) { // 实时族 20s 新鲜窗（引擎停写=真空闲，0 是真实值）
+    if (d.genTps != null) m['sglang:gen_throughput|{}'] = d.genTps;
+    if (d.acceptRate != null) m['sglang:spec_accept_rate|{}'] = d.acceptRate;
+    meta.specAcceptLen = d.acceptLen;
+  }
+  const b = st.batch;
+  if (b && t2 - b.at < 20000) {
+    if (b.running != null) m['sglang:num_running_reqs|{}'] = b.running;
+    if (b.queue != null) m['sglang:num_queue_reqs|{}'] = b.queue;
+  }
+  if (d && t2 - d.at < 600000) { // KV 状态族保持 10min（空闲无日志行但池占用慢变，超窗宁缺毋假）
+    if (d.usage != null) m['sglang:token_usage|{}'] = d.usage;
+    if (d.fullToken != null) m['sglang:kv_used_tokens|{}'] = d.fullToken;
+  }
+  if (st.kv.maxTotalTokens > 0) m['sglang:max_total_num_tokens|{}'] = st.kv.maxTotalTokens;
+  if (st.kv.pageSize > 0) m['sglang:page_size|{}'] = st.kv.pageSize;
+  if (st.kv.kvGb > 0) m['sglang:kv_cache_memory_usage_gb|{}'] = parseFloat(st.kv.kvGb.toFixed(2));
+  m['sglang:prompt_tokens_total|{}'] = st.prefill.promptTotal;
+  m['sglang:prefill_effective_tokens_total|{"mode":"input"}'] = st.prefill.input;
+  m['sglang:prefill_effective_tokens_total|{"mode":"device_hit"}'] = st.prefill.deviceHit;
+  m['sglang:num_requests_total|{}'] = st.prefill.completed;
+  // 预填充速度（3s 窗，mode=input 差值=未命中实算口径，与 buildSglangPrefillSpeed3s 同源；
+  // stats 主链里该函数拿的是每轮新建 hist 恒 undefined，故在此自算并由 handler 覆盖 bench_pp_tps）
+  st.ppHist.push({ t: t2, pp: st.prefill.input });
+  const cutoff = t2 - 3000;
+  while (st.ppHist.length > 3 && st.ppHist[1].t <= cutoff) st.ppHist.shift();
+  if (st.ppHist.length >= 2) {
+    const first = st.ppHist[0], last = st.ppHist[st.ppHist.length - 1];
+    const span = (last.t - first.t) / 1000;
+    if (span >= 0.5) meta.ppSpeed3s = Math.max(0, (last.pp - first.pp) / span);
+  }
+  return { map: m, meta };
+}
+
+// 同步取数口（供 readSglangPrefillLines / sglangTraceRecords 的 docker 回落借用上一帧环；
+// 连续轮询由 stats 主链的 sglangDockerSynth 负责，这里只负责"顺手踢一脚"）
+function sglangDockerPrefillLines(port) {
+  const st = __sglDockerLog.get(port);
+  return st ? st.lines : null;
+}
+function sglangDockerSchedulePoll(port) {
+  try { const p = sglangDockerSynth(port); if (p && p.catch) p.catch(() => {}); } catch (e) {}
+}
+
 // ====== SGLang 日志 prefill 命中（每请求 cached token 真值，08-30 vLLM 口径对齐）======
 // SGLang 日志 "Prefill batch, #new-seq, #new-token, #cached-token, ... #pending-token" 行的
 // #cached-token = 该请求 prefill 的真实缓存命中数（= vLLM num_cached_tokens 口径，引擎
@@ -4518,7 +4755,12 @@ function readSglangPrefillLines(port, pid) {
     }
     if (p !== st.path) { st.path = p; st.pos = 0; st.lines = []; }
   }
-  if (!st.path) return st.lines;
+  if (!st.path) {
+    // [qwen4-sglang-1205] docker 容器化引擎的 fd1/2 指向管道（非 .log 文件）读不到 →
+    // 回落 docker 日志合成模块的 Prefill 环（stats 主链 sglangDockerSynth 持续轮询刷新）。
+    try { const dl = sglangDockerPrefillLines(port); if (dl && dl.length) return dl; } catch (e) {}
+    return st.lines;
+  }
   try {
     const size = fs.statSync(st.path).size;
     if (size < st.pos) st.pos = 0; // 日志被截断/轮转
@@ -4590,7 +4832,27 @@ function sglangTraceRecords() {
         try { st.pos = p ? Math.max(0, fs.statSync(p).size - 2 * 1024 * 1024) : 0; } catch (e) { st.pos = 0; } // tail 种子
       }
     }
-    if (!st.path) continue;
+    if (!st.path) {
+      // [qwen4-sglang-1205] docker 日志口径回落（qwen4-sglang 这类容器引擎 fd 是管道）：
+      // 分组口径与 fd 路径完全一致（#new-seq>=1 且距上一行 >=3s = 新请求起点）。
+      let dl = [];
+      try { dl = sglangDockerPrefillLines(port) || []; sglangDockerSchedulePoll(port); } catch (e) {}
+      if (!dl.length) continue;
+      if (st._dlInit === undefined) { st._dlInit = true; st._dlLastT = 0; } // 首见全量回放（与 fd 路径 tail 2MB 种子同语义）
+      for (const L of dl) {
+        if (L.tMs <= st._dlLastT) continue;
+        st._dlLastT = L.tMs;
+        if (L.tMs < cutoffMs) continue;
+        if (L.newSeq >= 1 && (st.lastMs === null || L.tMs - st.lastMs >= 3000)) {
+          if (st.open) st.ring.push(st.open);
+          st.open = { tMs: L.tMs, prompt: 0, cached: 0, port };
+        }
+        st.lastMs = L.tMs;
+        if (st.open) { st.open.prompt += L.newToken; st.open.cached += L.cached; }
+      }
+      if (st.ring.length > 5000) st.ring.splice(0, st.ring.length - 5000);
+      continue;
+    }
     try {
       const size = fs.statSync(st.path).size;
       if (size < st.pos) { st.pos = Math.max(0, size - 2 * 1024 * 1024); st.open = null; st.lastMs = null; } // 日志截断/轮转
@@ -7137,6 +7399,9 @@ function fetchMetricsCached(url, ttlMs, timeoutMs) {
   let e = __metricsCache.get(url);
   if (!e) { e = { at: 0, text: null, inflight: null }; __metricsCache.set(url, e); }
   if (e.text != null && now - e.at < ttlMs) return Promise.resolve(e.text);
+  // [qwen4-sglang-1205] 404 负缓存 30s：端点未启用（SGLang 未带 --enable-metrics 时 /metrics
+  // 恒 404）——1Hz 级无效轮询会刷屏引擎日志（实测 40 分钟 824 条）并白耗往返。
+  if (e.notFound && now - e.at < 30000) return Promise.resolve(null);
   if (e.inflight) return e.inflight;
   e.inflight = new Promise((resolve, reject) => {
     let settled = false;
@@ -7144,11 +7409,17 @@ function fetchMetricsCached(url, ttlMs, timeoutMs) {
     let req;
     try {
       req = http.get(url, { timeout: timeoutMs, headers: { 'User-Agent': 'dsh-console' } }, (proxyRes) => {
+        if (proxyRes.statusCode === 404) {
+          e.at = Date.now(); e.text = null; e.notFound = true; e.inflight = null;
+          try { proxyRes.destroy(); } catch (_) {}
+          done(resolve, null);
+          return;
+        }
         let data = '';
         proxyRes.on('data', (c) => { data += c; if (data.length > 8e6) { try { req.destroy(); } catch (_) {} } });
         proxyRes.on('error', (err) => { e.inflight = null; done(reject, err); });
         proxyRes.on('end', () => {
-          e.at = Date.now(); e.text = data; e.inflight = null;
+          e.at = Date.now(); e.text = data; e.inflight = null; e.notFound = false; // [qwen4-sglang-1205]
           done(resolve, data);
         });
       });
@@ -11929,7 +12200,7 @@ function gpuBenchStart() {
 const STRATA_REMOTE_DEFAULT_BASE = 'http://192.168.1.38:8080';
 const STRATA_REMOTE_MAC_RE = /^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$/;
 const STRATA_REMOTE_BAT_RE = /^[A-Za-z0-9 :\\._\-]{1,200}$/;
-let __strataRemoteCfg = { mtime: -1, baseUrl: STRATA_REMOTE_DEFAULT_BASE, mac: '', sshHost: 'll@192.168.1.38', bat: '', broadcast: '192.168.1.255' };
+let __strataRemoteCfg = { mtime: -1, baseUrl: STRATA_REMOTE_DEFAULT_BASE, mac: '', sshHost: 'll@192.168.1.38', bat: '', broadcast: '192.168.1.255', apiKey: '' };
 function strataRemoteCfgGet() {
   const p = path.join(__dirname, 'strata-remote.json');
   try {
@@ -11944,12 +12215,79 @@ function strataRemoteCfgGet() {
         sshHost: String((j && j.sshHost) || 'll@192.168.1.38'),
         bat: String((j && j.bat) || ''),
         broadcast: String((j && j.broadcast) || '192.168.1.255'),
+        apiKey: String((j && j.apiKey) || ''),
       };
     }
   } catch (e) { /* 文件缺失/解析失败：保持上一次值（首跑即缺省 .38:8080） */ }
   return __strataRemoteCfg;
 }
 function strataRemoteBase() { return strataRemoteCfgGet().baseUrl; }
+
+// [strata-console-1205] 从远端 PC 采集硬件遥测（nvidia-smi + 系统计数器），3 秒缓存。
+const __strataHwCache = { at: 0, data: null };
+function strataRemoteHw(sshHost, ttlMs) {
+  const now = Date.now();
+  if (__strataHwCache.data && now - __strataHwCache.at < (ttlMs || 3000)) return Promise.resolve(__strataHwCache.data);
+  const cmd = "nvidia-smi --query-gpu=index,name,memory.used,memory.total,utilization.gpu,temperature.gpu,power.draw,power.limit,pcie.link.gen.current,pcie.link.width.current --format=csv,noheader,nounits";
+  return new Promise((resolve) => {
+    const { execFile } = require('child_process');
+    const timer = setTimeout(() => resolve(__strataHwCache.data || null), 6000);
+    execFile('ssh', ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=4', sshHost, cmd], { timeout: 6000, maxBuffer: 1024 * 1024 }, (err, stdout) => {
+      clearTimeout(timer);
+      if (err || !stdout) return resolve(__strataHwCache.data || null);
+      try {
+        const gpus = [];
+        let memUsed = 0, memTotal = 0, utilSum = 0, utilN = 0, tempMax = 0, powerSum = 0, powerLimit = 0;
+        let gen = null, width = null, gpuName = null;
+        const gpuPart = stdout.split('---CPU---')[0];
+        gpuPart.trim().split(/\r?\n/).forEach((line) => {
+          const c = line.split(',').map((x) => x.trim());
+          if (c.length < 10) return;
+          const g = {
+            index: parseInt(c[0], 10),
+            name: c[1],
+            mem_used: parseFloat(c[2]) * 1024 * 1024,
+            mem_total: parseFloat(c[3]) * 1024 * 1024,
+            util: parseFloat(c[4]),
+            temp: parseFloat(c[5]),
+            power: parseFloat(c[6]),
+            power_limit: parseFloat(c[7]),
+          };
+          if (!gpuName) gpuName = g.name;
+          gpus.push(g);
+          memUsed += g.mem_used || 0; memTotal += g.mem_total || 0;
+          if (!isNaN(g.util)) { utilSum += g.util; utilN++; }
+          if (!isNaN(g.temp) && g.temp > tempMax) tempMax = g.temp;
+          if (!isNaN(g.power)) powerSum += g.power;
+          if (!isNaN(g.power_limit)) powerLimit += g.power_limit;
+          if (gen == null && c[8] && c[8] !== '[N/A]') gen = parseInt(c[8], 10);
+          if (width == null && c[9] && c[9] !== '[N/A]') width = parseInt(c[9], 10);
+        });
+        let cpuVal = null, diskR = null, diskW = null;
+        try {
+          const cpuM = stdout.split('---CPU---')[1];
+          if (cpuM) { const n = parseInt((cpuM.split('---DISK---')[0] || '').trim(), 10); if (!isNaN(n)) cpuVal = n; }
+          const diskM = stdout.split('---DISK---')[1];
+          if (diskM) { const parts = (diskM.trim().split(/\r?\n/) || []).map(x => parseFloat(x)).filter(x => !isNaN(x)); if (parts.length >= 2) { diskR = parts[0]; diskW = parts[1]; } }
+        } catch (e) {}
+        const data = {
+          gpus, gpu_name: gpuName,
+          gpu_util: utilN ? utilSum / utilN : null,
+          gpu_mem_used: memUsed || null,
+          gpu_mem_total: memTotal || null,
+          gpu_temp: tempMax || null,
+          gpu_power: powerSum || null,
+          gpu_power_limit: powerLimit || null,
+          gpu_pcie_gen: gen, gpu_pcie_width: width,
+          cpu: cpuVal, disk_read_mb: diskR, disk_write_mb: diskW,
+          cores: null, threads: null,
+        };
+        __strataHwCache.data = data; __strataHwCache.at = Date.now();
+        resolve(data);
+      } catch (e) { resolve(__strataHwCache.data || null); }
+    });
+  });
+}
 function strataRemoteGet(base, sub, timeoutMs) {
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(), timeoutMs);
@@ -11970,8 +12308,70 @@ function strataRemoteSnapshot(all) {
     try {
       out.metrics = await strataRemoteGet(base, all ? '/metrics?requests=all' : '/metrics', 3000);
     } catch (e) {
-      out.ok = false;
-      out.msg = '远端 Strata /metrics 不可达：' + String((e && e.message) || e);
+      // [strata-console-1205] 新版 Strata（桌面端 host，0.2.x）：没有 /metrics。
+      // 用 /api/health + /v1/models 构造一份兼容视图，页面至少显示状态与模型。
+      try {
+        const key = (strataRemoteCfgGet().apiKey || '');
+        const hdr = key ? { Authorization: 'Bearer ' + key } : {};
+        const j = async (sub) => {
+          const ac = new AbortController();
+          const t = setTimeout(() => ac.abort(), 4000);
+          try {
+            const r = await fetch(base + sub, { signal: ac.signal, headers: { Accept: 'application/json', ...hdr } });
+            if (!r.ok) throw new Error('HTTP ' + r.status);
+            return await r.json();
+          } finally { clearTimeout(t); }
+        };
+        const [health, models] = await Promise.all([j('/api/health').catch(() => null), j('/v1/models').catch(() => null)]);
+        const list = (models && models.data) || [];
+        const first = list[0] || null;
+        const loaded = !!(first && first.status && first.status.value === 'loaded');
+        // [strata-console-1205] 从 .38 采集硬件遥测（SSH 免密，3s 缓存）
+        let hwData = null;
+        try { hwData = await strataRemoteHw(strataRemoteCfgGet().sshHost, 3000); } catch (e) { hwData = null; }
+        out.metrics = {
+          live: {
+            state: loaded ? 'idle' : 'reading',
+            busy: false,
+            requests_running: 0,
+            requests_queued: 0,
+            tokens_per_s: null,
+            context_used: null,
+            context_max: first ? (first.context_length || null) : null,
+          },
+          hardware: hwData ? {
+            gpu_util: hwData.gpu_util,
+            gpu_mem_used: hwData.gpu_mem_used,
+            gpu_mem_total: hwData.gpu_mem_total,
+            gpu_temp: hwData.gpu_temp,
+            gpu_power: hwData.gpu_power,
+            gpu_power_limit: hwData.gpu_power_limit,
+            gpu_pcie_gen: hwData.gpu_pcie_gen,
+            gpu_pcie_width: hwData.gpu_pcie_width,
+            cpu: hwData.cpu,
+            disk_read_mb: hwData.disk_read_mb,
+            disk_write_mb: hwData.disk_write_mb,
+            gpus: hwData.gpus || [],
+          } : { gpu: [] },
+          hardware_static: hwData ? { gpu_name: hwData.gpu_name, cores: hwData.cores, threads: hwData.threads, psutil: true } : {},
+          engine: {
+            version: '0.1.74.4',
+            max_context: first ? (first.context_length || null) : null,
+            model: first ? first.id : null,
+            arch: first ? ((first.architecture && first.architecture.input_modalities) || null) : null,
+            loaded,
+          },
+          history: {},
+          source: 'desktop-host',
+        };
+        out.health = health ? { ok: true, model: first ? first.id : null, loaded, raw: 'desktop-host' } : null;
+        out.mcp = null;
+        out.ok = true;
+        return out;
+      } catch (e2) {
+        out.ok = false;
+        out.msg = '远端 Strata 不可达：' + String((e2 && e2.message) || e2);
+      }
     }
     if (!c.health || Date.now() - c.healthAt > 5000) {
       try { c.health = await strataRemoteGet(base, '/health', 4000); c.healthAt = Date.now(); } catch (e) { /* 保留旧值 */ }
@@ -16043,11 +16443,32 @@ const server = http.createServer(async (req, res) => {
         // [hw-move 1005] 主端口拿不到 metrics 也是端口漂移的直接证据，顺手触发一次
         // 再探测（内部 5s 节流；探不到保持现状）。防止 stats 长期 {} 而无人纠偏。
         if (!data) { try { maybeReDetectBackend(); } catch (e) {} }
+        // [qwen4-sglang-1205] /metrics 不可用（SGLang 未带 --enable-metrics → 404/空体）
+        // 且主端口就是 SGLang 实例 → 从 docker 日志合成伪 sglang:* 指标 map 喂下方
+        // buildSglangStats 链路；响应带 metrics_src='docker-logs' 供前端标注口径。
+        // 严格限定 port===config.vllmPort（绝不拿旁路 sglang 实例冒充主端口数据）。
+        let _synth = null;
+        if (!data || data.indexOf('sglang:') < 0) {
+          try {
+            const _si = listSglangInstances().find(x => x.port === config.vllmPort);
+            if (_si) _synth = await sglangDockerSynth(_si.port);
+          } catch (e) {}
+        }
         try {
-          const m = parseMetrics(data);
+          const m = (_synth && _synth.map) ? _synth.map : parseMetrics(data);
           // SGLang 运行时：指标命名/结构不同，走独立构建器（vllm 路径保持不变）
           if (metricsNamespace(m) === 'sglang') {
             const sg = buildSglangStats(m, global.__tokTicker);
+            // [qwen4-sglang-1205] docker-logs 口径：标数据源 + 补预填充速度
+            //（buildSglangPrefillSpeed3s 在主链拿每轮新建 hist 恒 undefined，合成口径自算覆盖）
+            if (_synth && _synth.map && _synth.meta) {
+              sg.metrics_src = 'docker-logs';
+              sg.metrics_meta = _synth.meta;
+              if (_synth.meta.ppSpeed3s != null) sg.bench_pp_tps = parseFloat(_synth.meta.ppSpeed3s.toFixed(1));
+              // buildSglangStats 不产 port 字段 → 下方 _primSg/readSglangPrefillLines 查找恒空
+              //（既有隐性断点），合成口径下补主端口，让逐请求缓存归属走 docker 环回落。
+              if (sg.port == null) sg.port = config.vllmPort;
+            }
             // 引擎实测总生成吞吐（3s 窗口，gen_throughput gauge 平均，与 tg TPS 同源）
             const genSpeed1s = buildSglangGenSpeed1s(m);
             // 引擎实测预填充吞吐（3s 窗口，prefill_effective_tokens_total{mode=input} 差值）
